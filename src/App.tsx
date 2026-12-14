@@ -263,6 +263,7 @@ export default function App() {
             <div className="center-col">
               {chapter ? (
                 <Editor
+                  key={project.id}
                   project={project}
                   chapter={chapter}
                   projectWords={totalWords}

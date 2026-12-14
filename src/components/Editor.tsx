@@ -30,6 +30,16 @@ type Props = {
 type Snapshot = { html: string; caret: number }
 
 const FONT_FAMILIES = ['Georgia', 'Times New Roman', 'Garamond', 'Arial', 'Calibri', 'Verdana', 'Courier New', 'Comic Sans MS']
+
+const RIBBON_TABS: { key: string; label: string }[] = [
+  { key: 'home', label: 'Home' },
+  { key: 'font', label: 'Font' },
+  { key: 'paragraph', label: 'Paragraph' },
+  { key: 'styles', label: 'Styles' },
+  { key: 'insert', label: 'Insert' },
+  { key: 'page', label: 'Page Layout' },
+  { key: 'view', label: 'View' },
+]
 const FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 22, 28, 36, 48, 72]
 const FONT_COLORS = ['#000000', '#c00000', '#0000cc', '#007a33', '#d4a017', '#7b2d8b', '#808080', '#ffffff']
 const HILITE_COLORS = ['#ffff00', '#92d050', '#ffc0cb', '#00b0f0', '#ffa500', '#d9d9d9']
@@ -76,6 +86,48 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const [recentColors, setRecentColors] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('eljohn-recent-colors') || '[]') } catch { return [] }
   })
+
+  // ---------- ribbon (Word-style minimise/expand) ----------
+  const [ribbonMin, setRibbonMin] = useState<boolean>(() => localStorage.getItem('eljohn-ribbon-min') === '1')
+  const [ribbonTab, setRibbonTab] = useState<string>(() => localStorage.getItem('eljohn-ribbon-tab') || 'home')
+  const [peekTab, setPeekTab] = useState<string | null>(null)
+  const [collapsed, setCollapsed] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('eljohn-ribbon-collapsed') || '[]') } catch { return [] }
+  })
+
+  function setRibbonMinPersist(v: boolean) {
+    setRibbonMin(v)
+    if (!v) setPeekTab(null)
+    localStorage.setItem('eljohn-ribbon-min', v ? '1' : '0')
+  }
+  function setRibbonTabPersist(t: string) {
+    setRibbonTab(t)
+    localStorage.setItem('eljohn-ribbon-tab', t)
+  }
+  function toggleGroupCollapse(g: string) {
+    setCollapsed(prev => {
+      const next = prev.includes(g) ? prev.filter(x => x !== g) : [...prev, g]
+      localStorage.setItem('eljohn-ribbon-collapsed', JSON.stringify(next))
+      return next
+    })
+  }
+  function onRibbonTabClick(t: string) {
+    if (ribbonMin) setPeekTab(peekTab === t ? null : t)
+    else setRibbonTabPersist(t)
+  }
+  const visibleTab: string | null = ribbonMin ? peekTab : ribbonTab
+
+  // Ctrl+F1 toggles ribbon minimise/expand (Word parity)
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'F1') {
+        e.preventDefault()
+        setRibbonMinPersist(!ribbonMin)
+      }
+    }
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [ribbonMin])
 
   const editRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -732,129 +784,200 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
       </div>
 
       <div className="toolbar">
-        <span className="tb-group" title="Undo / Redo">
-          <button className="mini" onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)">↩</button>
-          <button className="mini" onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Y)">↪</button>
-        </span>
-        <span className="tb-group" title="Clipboard">
-          <button className="mini" onClick={doCut} title="Cut (Ctrl+X)">Cut</button>
-          <button className="mini" onClick={doCopy} title="Copy (Ctrl+C)">Copy</button>
-          <button className="mini" onClick={doPaste} title="Paste with formatting (Ctrl+V)">Paste</button>
-          <button className="mini" onClick={doPastePlain} title="Paste as plain text (Ctrl+Shift+V)">Paste Text</button>
-        </span>
-        <span className="tb-group tb-font" title="Font">
-          <select value={fontFamily} onChange={e => doFontFamily(e.target.value)} title="Font family">
-            {FONT_FAMILIES.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
-          </select>
-          <select value={fontSize} onChange={e => doFontSize(parseInt(e.target.value, 10))} title="Font size">
-            {!FONT_SIZES.includes(fontSize) && <option value={fontSize}>{fontSize}</option>}
-            {FONT_SIZES.map(s => <option key={s} value={s}>{s}</option>)}
-          </select>
-          <input
-            type="number" min={4} max={200} value={fontSize} style={{ width: 52 }}
-            title="Type a font size (4-200)"
-            onChange={e => { const v = parseInt(e.target.value, 10); if (v >= 4 && v <= 200) doFontSize(v) }}
-          />
-          <button className="mini" onClick={() => fmt('bold')} title="Bold (Ctrl+B)"><b>B</b></button>
-          <button className="mini" onClick={() => fmt('italic')} title="Italic (Ctrl+I)"><i>I</i></button>
-          <button className="mini" onClick={() => fmt('underline')} title="Underline (Ctrl+U)"><u>U</u></button>
-          <button className="mini" onClick={() => fmt('strikeThrough')} title="Strikethrough"><s>S</s></button>
-          <button className="mini" onClick={() => fmt('superscript')} title="Superscript (Ctrl+Shift+=)">x²</button>
-          <button className="mini" onClick={() => fmt('subscript')} title="Subscript (Ctrl+=)">x₂</button>
-          <span className="color-wrap">
-            <button className="mini color-btn" onClick={() => setColorMenu(colorMenu === 'font' ? null : 'font')} title="Font color">
-              <span className="color-chip" style={{ borderBottom: '3px solid #c00000' }}>A</span>
-            </button>
-            {colorMenu === 'font' && (
-              <ColorMenu colors={FONT_COLORS} recents={recentColors} onPick={doForeColor} onClose={() => setColorMenu(null)} allowNone={false} />
-            )}
-          </span>
-          <span className="color-wrap">
-            <button className="mini color-btn" onClick={() => setColorMenu(colorMenu === 'hilite' ? null : 'hilite')} title="Highlight color">
-              <span className="color-chip" style={{ background: '#ffff00' }}>ab</span>
-            </button>
-            {colorMenu === 'hilite' && (
-              <ColorMenu colors={HILITE_COLORS} recents={recentColors} onPick={doHiliteColor} onClose={() => setColorMenu(null)} allowNone={true} />
-            )}
-          </span>
-          <button className="mini" onClick={() => { editRef.current?.focus(); clearAllFormatting(editRef.current!); onInput() }} title="Clear all formatting">Clear</button>
-        </span>
-        <span className="tb-group tb-para" title="Paragraph">
-          <button className="mini" onClick={() => doAlign('left')} title="Align left (Ctrl+L)">⇤</button>
-          <button className="mini" onClick={() => doAlign('center')} title="Center (Ctrl+E)">↔</button>
-          <button className="mini" onClick={() => doAlign('right')} title="Align right (Ctrl+R)">⇥</button>
-          <button className="mini" onClick={() => doAlign('justify')} title="Justify (Ctrl+J)">≡</button>
-          <select defaultValue="" title="Line spacing" onChange={e => { if (e.target.value) { editRef.current?.focus(); setLineSpacing(selectedBlocks(editRef.current!), e.target.value); onInput(); e.currentTarget.value = '' } }}>
-            <option value="" disabled>Spacing</option>
-            {['1', '1.15', '1.5', '2'].map(v => <option key={v} value={v}>{v}</option>)}
-          </select>
-          <select defaultValue="" title="Paragraph spacing before/after" onChange={e => {
-            const v = e.target.value
-            if (!v) return
-            editRef.current?.focus()
-            const [b, a] = v.split('/')
-            setParagraphSpacing(selectedBlocks(editRef.current!), b ? b + 'pt' : '', a ? a + 'pt' : '')
-            onInput(); e.currentTarget.value = ''
-          }}>
-            <option value="" disabled>Para space</option>
-            <option value="0/0">0 / 0 pt</option>
-            <option value="6/6">6 / 6 pt</option>
-            <option value="12/12">12 / 12 pt</option>
-            <option value="0/6">0 / 6 pt</option>
-            <option value="12/0">12 / 0 pt</option>
-          </select>
-          <button className="mini" onClick={() => { editRef.current?.focus(); changeIndent(selectedBlocks(editRef.current!), 1); onInput() }} title="Increase indent">⇥|</button>
-          <button className="mini" onClick={() => { editRef.current?.focus(); changeIndent(selectedBlocks(editRef.current!), -1); onInput() }} title="Decrease indent">|⇤</button>
-          <button className="mini" onClick={() => { editRef.current?.focus(); setFirstLineIndent(selectedBlocks(editRef.current!), true); onInput() }} title="First-line indent">F⇥</button>
-        </span>
-        <span className="tb-group tb-styles" title="Styles">
-          <select value={styleName} onChange={e => doBlockStyle(e.target.value)} title="Paragraph styles">
-            {STYLE_LABELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          </select>
-          <button className="mini" onClick={() => fmt('insertUnorderedList')} title="Bulleted list">•≡</button>
-          <button className="mini" onClick={() => fmt('insertOrderedList')} title="Numbered list (Tab/Shift+Tab inside a list changes level)">1≡</button>
-          <button className="mini" onClick={() => doBlockStyle('quote')} title="Quote block">❝</button>
-          <button className="mini" onClick={() => doBlockStyle('code')} title="Code block">{'</>'}</button>
-        </span>
-        <span className="tb-group tb-insert" title="Insert">
-          <button className="mini" onClick={insertLink} title="Link (Ctrl+K)">Link</button>
-          <button className="mini" onClick={() => { editRef.current?.focus(); document.execCommand('insertHorizontalRule'); onInput() }} title="Horizontal line">—</button>
-          <button className="mini" onClick={insertPageBreak} title="Page break (Ctrl+Enter)">P⇥</button>
-          <select defaultValue="" title="Insert table" onChange={e => { const v = e.target.value; if (v) { insertTable(parseInt(v[0]), parseInt(v[2])); e.currentTarget.value = '' } }}>
-            <option value="" disabled>Table</option>
-            <option value="2x2">2×2</option>
-            <option value="3x3">3×3</option>
-            <option value="4x4">4×4</option>
-          </select>
-          <button className="mini" onClick={() => tableOp('addRow')} title="Add table row">+row</button>
-          <button className="mini" onClick={() => tableOp('addCol')} title="Add table column">+col</button>
-          <button className="mini" onClick={() => tableOp('delRow')} title="Delete table row">−row</button>
-          <button className="mini" onClick={() => tableOp('delCol')} title="Delete table column">−col</button>
-          <button className="mini" onClick={insertFootnote} title="Insert footnote">Fn</button>
-          <button className="mini" onClick={() => insertCaption('figure')} title="Insert figure caption">CapF</button>
-          <button className="mini" onClick={() => insertCaption('table')} title="Insert table caption">CapT</button>
-          <button className="mini" onClick={insertOrUpdateToc} title="Insert / update table of contents from headings">TOC</button>
-          <select defaultValue="" title="Image placeholder" onChange={e => {
-            if (!e.target.value) return
-            insertHtmlAtCaret(editRef.current!, `<div class="img-ph">[Image: ${escapeHtml(e.target.value)}]</div><p><br></p>`)
-            onInput(); e.currentTarget.value = ''
-          }}>
-            <option value="" disabled>Image</option>
-            <option value="placeholder">Placeholder...</option>
-          </select>
-        </span>
-        <span className="tb-group" title="Tools">
-          <button className="mini" onClick={() => openFind(false)} title="Find (Ctrl+F)">Find</button>
-          <button className="mini" onClick={() => openFind(true)} title="Find & Replace (Ctrl+H)">Replace</button>
-          <button className="mini" onClick={doSaveVersion} title="Save version (Ctrl+S)">Save Version</button>
-          <button className="mini" onClick={() => setShowVersions(!showVersions)}>Versions ({versions.length})</button>
-          <button className="mini" onClick={addComment}>Comment</button>
-          <button className="mini" onClick={suggestEdit}>Suggest Edit</button>
-          <button className="mini" onClick={runProofCheck}>Proof Check</button>
-          <button className="mini" onClick={askAi} title="Local AI only — off by default">AI Ideas</button>
-          <button className={'mini' + (showMarks ? ' active' : '')} onClick={() => setShowMarks(!showMarks)} title="Show formatting marks (¶)">¶</button>
-          <button className="mini" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Editor theme">{theme === 'dark' ? '☀' : '☾'}</button>
-        </span>
+        <div className="ribbon-tabs" onDoubleClick={() => setRibbonMinPersist(!ribbonMin)}>
+          {RIBBON_TABS.map(t => (
+            <button key={t.key} className={'ribbon-tab' + ((ribbonMin ? peekTab : ribbonTab) === t.key ? ' active' : '')} onClick={() => onRibbonTabClick(t.key)}>{t.label}</button>
+          ))}
+          <span className="ribbon-spacer" />
+          <button className="mini ribbon-toggle" onClick={() => setRibbonMinPersist(!ribbonMin)} title="Minimise / expand ribbon (Ctrl+F1)">{ribbonMin ? '▼ Expand Ribbon' : '▲ Minimise Ribbon'}</button>
+        </div>
+        {visibleTab === 'home' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group' + (collapsed.includes('undo') ? ' collapsed' : '')} title="Undo / Redo">
+              <span className="grp-body">
+                <button className="mini" onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)">↩</button>
+                <button className="mini" onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Y)">↪</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('undo')} title="Collapse / expand group">{collapsed.includes('undo') ? '+' : '–'}</button>
+            </span>
+            <span className={'tb-group' + (collapsed.includes('clip') ? ' collapsed' : '')} title="Clipboard">
+              <span className="grp-body">
+                <button className="mini" onClick={doCut} title="Cut (Ctrl+X)">Cut</button>
+                <button className="mini" onClick={doCopy} title="Copy (Ctrl+C)">Copy</button>
+                <button className="mini" onClick={doPaste} title="Paste with formatting (Ctrl+V)">Paste</button>
+                <button className="mini" onClick={doPastePlain} title="Paste as plain text (Ctrl+Shift+V)">Paste Text</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('clip')} title="Collapse / expand group">{collapsed.includes('clip') ? '+' : '–'}</button>
+            </span>
+            <span className={'tb-group' + (collapsed.includes('tools') ? ' collapsed' : '')} title="Tools">
+              <span className="grp-body">
+                <button className="mini" onClick={() => openFind(false)} title="Find (Ctrl+F)">Find</button>
+                <button className="mini" onClick={() => openFind(true)} title="Find & Replace (Ctrl+H)">Replace</button>
+                <button className="mini" onClick={doSaveVersion} title="Save version (Ctrl+S)">Save Version</button>
+                <button className="mini" onClick={() => setShowVersions(!showVersions)}>Versions ({versions.length})</button>
+                <button className="mini" onClick={addComment}>Comment</button>
+                <button className="mini" onClick={suggestEdit}>Suggest Edit</button>
+                <button className="mini" onClick={runProofCheck}>Proof Check</button>
+                <button className="mini" onClick={askAi} title="Local AI only — off by default">AI Ideas</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('tools')} title="Collapse / expand group">{collapsed.includes('tools') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
+        {visibleTab === 'font' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group tb-font' + (collapsed.includes('font') ? ' collapsed' : '')} title="Font">
+              <span className="grp-body">
+                <select value={fontFamily} onChange={e => doFontFamily(e.target.value)} title="Font family">
+                  {FONT_FAMILIES.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+                </select>
+                <select value={fontSize} onChange={e => doFontSize(parseInt(e.target.value, 10))} title="Font size">
+                  {!FONT_SIZES.includes(fontSize) && <option value={fontSize}>{fontSize}</option>}
+                  {FONT_SIZES.map(s => <option key={s} value={s}>{s}</option>)}
+                </select>
+                <input
+                  type="number" min={4} max={200} value={fontSize} style={{ width: 52 }}
+                  title="Type a font size (4-200)"
+                  onChange={e => { const v = parseInt(e.target.value, 10); if (v >= 4 && v <= 200) doFontSize(v) }}
+                />
+                <button className="mini" onClick={() => fmt('bold')} title="Bold (Ctrl+B)"><b>B</b></button>
+                <button className="mini" onClick={() => fmt('italic')} title="Italic (Ctrl+I)"><i>I</i></button>
+                <button className="mini" onClick={() => fmt('underline')} title="Underline (Ctrl+U)"><u>U</u></button>
+                <button className="mini" onClick={() => fmt('strikeThrough')} title="Strikethrough"><s>S</s></button>
+                <button className="mini" onClick={() => fmt('superscript')} title="Superscript (Ctrl+Shift+=)">x²</button>
+                <button className="mini" onClick={() => fmt('subscript')} title="Subscript (Ctrl+=)">x₂</button>
+                <span className="color-wrap">
+                  <button className="mini color-btn" onClick={() => setColorMenu(colorMenu === 'font' ? null : 'font')} title="Font color">
+                    <span className="color-chip" style={{ borderBottom: '3px solid #c00000' }}>A</span>
+                  </button>
+                  {colorMenu === 'font' && (
+                    <ColorMenu colors={FONT_COLORS} recents={recentColors} onPick={doForeColor} onClose={() => setColorMenu(null)} allowNone={false} />
+                  )}
+                </span>
+                <span className="color-wrap">
+                  <button className="mini color-btn" onClick={() => setColorMenu(colorMenu === 'hilite' ? null : 'hilite')} title="Highlight color">
+                    <span className="color-chip" style={{ background: '#ffff00' }}>ab</span>
+                  </button>
+                  {colorMenu === 'hilite' && (
+                    <ColorMenu colors={HILITE_COLORS} recents={recentColors} onPick={doHiliteColor} onClose={() => setColorMenu(null)} allowNone={true} />
+                  )}
+                </span>
+                <button className="mini" onClick={() => { editRef.current?.focus(); clearAllFormatting(editRef.current!); onInput() }} title="Clear all formatting">Clear</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('font')} title="Collapse / expand group">{collapsed.includes('font') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
+        {visibleTab === 'paragraph' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group tb-para' + (collapsed.includes('para') ? ' collapsed' : '')} title="Paragraph">
+              <span className="grp-body">
+                <button className="mini" onClick={() => doAlign('left')} title="Align left (Ctrl+L)">⇤</button>
+                <button className="mini" onClick={() => doAlign('center')} title="Center (Ctrl+E)">↔</button>
+                <button className="mini" onClick={() => doAlign('right')} title="Align right (Ctrl+R)">⇥</button>
+                <button className="mini" onClick={() => doAlign('justify')} title="Justify (Ctrl+J)">≡</button>
+                <select defaultValue="" title="Line spacing" onChange={e => { if (e.target.value) { editRef.current?.focus(); setLineSpacing(selectedBlocks(editRef.current!), e.target.value); onInput(); e.currentTarget.value = '' } }}>
+                  <option value="" disabled>Spacing</option>
+                  {['1', '1.15', '1.5', '2'].map(v => <option key={v} value={v}>{v}</option>)}
+                </select>
+                <select defaultValue="" title="Paragraph spacing before/after" onChange={e => {
+                  const v = e.target.value
+                  if (!v) return
+                  editRef.current?.focus()
+                  const [b, a] = v.split('/')
+                  setParagraphSpacing(selectedBlocks(editRef.current!), b ? b + 'pt' : '', a ? a + 'pt' : '')
+                  onInput(); e.currentTarget.value = ''
+                }}>
+                  <option value="" disabled>Para space</option>
+                  <option value="0/0">0 / 0 pt</option>
+                  <option value="6/6">6 / 6 pt</option>
+                  <option value="12/12">12 / 12 pt</option>
+                  <option value="0/6">0 / 6 pt</option>
+                  <option value="12/0">12 / 0 pt</option>
+                </select>
+                <button className="mini" onClick={() => { editRef.current?.focus(); changeIndent(selectedBlocks(editRef.current!), 1); onInput() }} title="Increase indent">⇥|</button>
+                <button className="mini" onClick={() => { editRef.current?.focus(); changeIndent(selectedBlocks(editRef.current!), -1); onInput() }} title="Decrease indent">|⇤</button>
+                <button className="mini" onClick={() => { editRef.current?.focus(); setFirstLineIndent(selectedBlocks(editRef.current!), true); onInput() }} title="First-line indent">F⇥</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('para')} title="Collapse / expand group">{collapsed.includes('para') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
+        {visibleTab === 'styles' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group tb-styles' + (collapsed.includes('styles') ? ' collapsed' : '')} title="Styles">
+              <span className="grp-body">
+                <select value={styleName} onChange={e => doBlockStyle(e.target.value)} title="Paragraph styles">
+                  {STYLE_LABELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+                <button className="mini" onClick={() => fmt('insertUnorderedList')} title="Bulleted list">•≡</button>
+                <button className="mini" onClick={() => fmt('insertOrderedList')} title="Numbered list (Tab/Shift+Tab inside a list changes level)">1≡</button>
+                <button className="mini" onClick={() => doBlockStyle('quote')} title="Quote block">❝</button>
+                <button className="mini" onClick={() => doBlockStyle('code')} title="Code block">{'</>'}</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('styles')} title="Collapse / expand group">{collapsed.includes('styles') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
+        {visibleTab === 'insert' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group tb-insert' + (collapsed.includes('insert') ? ' collapsed' : '')} title="Insert">
+              <span className="grp-body">
+                <button className="mini" onClick={insertLink} title="Link (Ctrl+K)">Link</button>
+                <button className="mini" onClick={() => { editRef.current?.focus(); document.execCommand('insertHorizontalRule'); onInput() }} title="Horizontal line">—</button>
+                <button className="mini" onClick={insertPageBreak} title="Page break (Ctrl+Enter)">P⇥</button>
+                <select defaultValue="" title="Insert table" onChange={e => { const v = e.target.value; if (v) { insertTable(parseInt(v[0]), parseInt(v[2])); e.currentTarget.value = '' } }}>
+                  <option value="" disabled>Table</option>
+                  <option value="2x2">2×2</option>
+                  <option value="3x3">3×3</option>
+                  <option value="4x4">4×4</option>
+                </select>
+                <button className="mini" onClick={() => tableOp('addRow')} title="Add table row">+row</button>
+                <button className="mini" onClick={() => tableOp('addCol')} title="Add table column">+col</button>
+                <button className="mini" onClick={() => tableOp('delRow')} title="Delete table row">−row</button>
+                <button className="mini" onClick={() => tableOp('delCol')} title="Delete table column">−col</button>
+                <button className="mini" onClick={insertFootnote} title="Insert footnote">Fn</button>
+                <button className="mini" onClick={() => insertCaption('figure')} title="Insert figure caption">CapF</button>
+                <button className="mini" onClick={() => insertCaption('table')} title="Insert table caption">CapT</button>
+                <button className="mini" onClick={insertOrUpdateToc} title="Insert / update table of contents from headings">TOC</button>
+                <select defaultValue="" title="Image placeholder" onChange={e => {
+                  if (!e.target.value) return
+                  insertHtmlAtCaret(editRef.current!, `<div class="img-ph">[Image: ${escapeHtml(e.target.value)}]</div><p><br></p>`)
+                  onInput(); e.currentTarget.value = ''
+                }}>
+                  <option value="" disabled>Image</option>
+                  <option value="placeholder">Placeholder...</option>
+                </select>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('insert')} title="Collapse / expand group">{collapsed.includes('insert') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
+        {visibleTab === 'page' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group' + (collapsed.includes('page') ? ' collapsed' : '')} title="Page layout">
+              <span className="grp-body">
+                <button className="mini" onClick={() => setShowPageSetup(true)} title="Page size, margins, orientation, columns, headers">Page Setup</button>
+                <button className="mini" onClick={() => setShowPrintPreview(true)} title="Preview pages as exported">Print Preview</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('page')} title="Collapse / expand group">{collapsed.includes('page') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
+        {visibleTab === 'view' && (
+          <div className="ribbon-groups">
+            <span className={'tb-group' + (collapsed.includes('view') ? ' collapsed' : '')} title="View">
+              <span className="grp-body">
+                <select value={zoom} onChange={e => setZoom(parseFloat(e.target.value))} title="Zoom">
+                  {[0.8, 1, 1.25, 1.5].map(z => <option key={z} value={z}>{Math.round(z * 100)}%</option>)}
+                </select>
+                <button className={'mini' + (showMarks ? ' active' : '')} onClick={() => setShowMarks(!showMarks)} title="Show formatting marks (¶)">¶</button>
+                <button className="mini" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Editor theme">{theme === 'dark' ? '☀' : '☾'}</button>
+              </span>
+              <button className="mini grp-toggle" onClick={() => toggleGroupCollapse('view')} title="Collapse / expand group">{collapsed.includes('view') ? '+' : '–'}</button>
+            </span>
+          </div>
+        )}
       </div>
 
       {findOpen && (
@@ -979,7 +1102,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
       {view === 'pages' && (
         <div className="pages-note">Print layout is a read-only preview of pages, headers and page numbers. Switch back to Draft view to edit.</div>
       )}
-      <div className={'editor-stack theme-' + theme} style={{ zoom, display: view === 'pages' ? 'none' : undefined }}>
+      <div className={'editor-stack theme-' + theme} style={{ zoom, display: view === 'pages' ? 'none' : undefined }} onMouseDown={() => setPeekTab(null)}>
         <div
           ref={editRef}
           className={'rich-editor' + (showMarks ? ' show-marks' : '')}

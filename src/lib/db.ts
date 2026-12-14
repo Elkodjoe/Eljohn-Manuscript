@@ -69,6 +69,8 @@ export const api = {
   writeClipboard: (t: string) => ipc()('clipboard:writeText', t),
   // migration
   migrateImport: (payload: unknown) => ipc()('migrate:import', payload),
+  // import JSON into an existing project
+  importIntoProject: (pid: string, payload: unknown) => ipc()('import:intoProject', pid, payload),
   // AI (Ollama, localhost only, opt-in)
   aiCheck: () => ipc()('ai:check'),
   aiSuggest: (text: string, model: string) => ipc()('ai:suggest', text, model),

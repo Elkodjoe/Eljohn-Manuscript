@@ -647,6 +647,34 @@ ipcMain.handle('migrate:import', (_e, payload: any) => {
   return created
 })
 
+// Import a JSON dump into an EXISTING project (chapters appended, project_id set on every row)
+ipcMain.handle('import:intoProject', (_e, pid: string, payload: any) => {
+  const d = db(pid)
+  const chapters: any[] = payload.chapters || []
+  const start = (d.prepare('SELECT COALESCE(MAX(order_index),-1) m FROM chapters WHERE project_id=?').get(pid) as any).m + 1
+  const newIds: string[] = []
+  d.transaction(() => {
+    chapters.forEach((c: any, i: number) => {
+      const id = uid()
+      newIds.push(id)
+      d.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(id, pid, c.title || `Imported chapter ${i + 1}`, start + i, c.content_md || '',
+        countWords(c.content_md || ''), c.status || 'draft', c.created_at || nowIso(), c.updated_at || nowIso())
+    })
+    for (const n of payload.research || []) {
+      d.prepare('INSERT INTO research(id,project_id,title,content,source,tags,linked_chapter,created_at) VALUES(?,?,?,?,?,?,?,?)')
+        .run(uid(), pid, n.title || '', n.content || '', n.source || '', n.tags || '', n.linked_chapter || null, n.created_at || nowIso())
+    }
+    for (const g of payload.glossary || []) {
+      d.prepare('INSERT INTO glossary(id,project_id,term,definition) VALUES(?,?,?,?)')
+        .run(uid(), pid, g.term || '', g.definition || '')
+    }
+  })()
+  logActivity(d, pid, `Imported ${chapters.length} chapter(s) from JSON into this project`)
+  recordWordHistory(d, pid)
+  return getProject(pid)
+})
+
 // ---------- local AI (Ollama on localhost only, opt-in) ----------
 
 ipcMain.handle('ai:check', async () => {

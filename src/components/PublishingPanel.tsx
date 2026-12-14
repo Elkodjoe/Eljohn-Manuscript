@@ -14,6 +14,46 @@ type Props = {
 export default function PublishingPanel({ project, chapters, backups, exports: exportList, onChanged, onRefreshArtifacts }: Props) {
   const [busy, setBusy] = useState('')
   const [snapshotName, setSnapshotName] = useState('')
+  const [pendingImport, setPendingImport] = useState<{ name: string; payload: any } | null>(null)
+  const [importReport, setImportReport] = useState('')
+
+  async function pickImportFile() {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.json,application/json'
+    input.onchange = () => {
+      const file = input.files && input.files[0]
+      if (!file) return
+      const reader = new FileReader()
+      reader.onload = () => {
+        try {
+          const payload = JSON.parse(String(reader.result))
+          if (!Array.isArray(payload.chapters)) { alert('This file has no "chapters" array — not an Eljohn project JSON.'); return }
+          setPendingImport({ name: file.name, payload })
+        } catch (err: any) {
+          alert('Could not read JSON: ' + (err?.message || err))
+        }
+      }
+      reader.readAsText(file)
+    }
+    input.click()
+  }
+
+  async function doImport() {
+    if (!pendingImport) return
+    setBusy('import')
+    try {
+      const count = pendingImport.payload.chapters.length
+      const result = await api.importIntoProject(project.id, pendingImport.payload)
+      setPendingImport(null)
+      setImportReport(`Imported ${count} chapter(s) into "${(result as any).project.title}".`)
+      onChanged()
+    } catch (err: any) {
+      alert('Import failed: ' + (err?.message || err))
+    } finally {
+      setBusy('')
+    }
+  }
 
   const allChaptersFinal = chapters.length > 0 && chapters.every(c => c.status === 'final')
   const checklist: { key: string; label: string; done: boolean }[] = [
@@ -84,6 +124,28 @@ export default function PublishingPanel({ project, chapters, backups, exports: e
         <button disabled={busy !== ''} onClick={() => runExport('json', () => api.exportJson(project.id))}>Project → JSON (full dump)</button>
       </div>
       <p className="muted">DOCX: Georgia 12pt, Title 22pt bold centered, H1 18pt bold, H2 14pt bold, 1.4 spacing. PDF: serif 12pt, 1.4 spacing, title page.</p>
+
+      <h3>Import JSON into this project</h3>
+      {importReport && <div className="note"><p>{importReport}</p></div>}
+      {pendingImport ? (
+        <div className="note">
+          <p><b>Import into {project.title}?</b></p>
+          <p>
+            {pendingImport.name} — {pendingImport.payload.chapters.length} chapter{pendingImport.payload.chapters.length === 1 ? '' : 's'} found
+            {(pendingImport.payload.research || []).length > 0 && `, ${(pendingImport.payload.research).length} research note(s)`}
+            {(pendingImport.payload.glossary || []).length > 0 && `, ${(pendingImport.payload.glossary).length} glossary term(s)`}.
+            Chapters are appended after the existing ones. Nothing is overwritten.
+          </p>
+          <div className="btn-row">
+            <button className="primary" disabled={busy !== ''} onClick={doImport}>{busy === 'import' ? 'Importing...' : 'Import here'}</button>
+            <button onClick={() => setPendingImport(null)}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <div className="btn-row">
+          <button disabled={busy !== ''} onClick={pickImportFile}>{busy === 'import' ? 'Working...' : 'Choose JSON file...'}</button>
+        </div>
+      )}
 
       <h3>Metadata</h3>
       <div className="meta-grid">
