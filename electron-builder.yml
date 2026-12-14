@@ -1,0 +1,6 @@
+appId: com.eljohn.manuscript
+productName: Eljohn Manuscript
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json

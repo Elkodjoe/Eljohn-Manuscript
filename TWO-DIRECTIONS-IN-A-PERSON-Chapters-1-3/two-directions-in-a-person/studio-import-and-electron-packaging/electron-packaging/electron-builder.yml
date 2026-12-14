@@ -1,0 +1,27 @@
+appId: com.kingdomintelligence.manuscriptstudio
+productName: Advanced Manuscript Studio
+copyright: Copyright © 2026 Emmanuel Kodjoe
+directories:
+  output: dist
+  buildResources: build
+files:
+  - main.js
+  - preload.js
+  - renderer/**/*
+  - package.json
+win:
+  target: [nsis]
+  icon: build/icon.ico
+mac:
+  target: [dmg]
+  category: public.app-category.productivity
+linux:
+  target: [AppImage]
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+publish:
+  provider: github
+  owner: Elkodjoe
+  repo: manuscript-studio
