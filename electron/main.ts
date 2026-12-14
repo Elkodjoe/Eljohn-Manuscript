@@ -1,12 +1,510 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
 import path from 'path'
+import fs from 'fs'
+import {
+  ensureDirs, listProjects, createProject, getProject, openProjectDb, closeProjectDb, closeAllDbs,
+  projectDir, uid, nowIso, countWords, logActivity, ROOT,
+} from './db'
+import {
+  buildDocx, buildPdf, bookToMarkdown, buildJsonDump,
+  createBackup, listBackups, restoreBackup, pruneBackups,
+} from './exporters'
+
 let win: BrowserWindow | null = null
+let lastOpenProjectId: string | null = null
+
 function createWindow() {
-  win = new BrowserWindow({ width: 1280, height: 800, webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } })
+  win = new BrowserWindow({
+    width: 1360, height: 860,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true, nodeIntegration: false,
+    },
+  })
   if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL)
   else win.loadFile(path.join(__dirname, '../dist/index.html'))
 }
-app.whenReady().then(() => { createWindow(); app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() }) })
+
+function db(pid: string) {
+  return openProjectDb(pid)
+}
+
+app.whenReady().then(async () => {
+  ensureDirs()
+  createWindow()
+  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
+})
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-ipcMain.handle('dialog:openFolder', async () => { const r = await dialog.showOpenDialog({ properties: ['openDirectory'] }); return r.filePaths[0] || null })
-ipcMain.handle('app:version', () => app.getVersion())
+
+// Auto-backup on close: keep last 20
+app.on('before-quit', () => {
+  if (lastOpenProjectId) {
+    try { createBackup(lastOpenProjectId, 'auto') } catch { /* best effort */ }
+  }
+  closeAllDbs()
+})
+
+// ---------- projects ----------
+
+ipcMain.handle('projects:list', () => listProjects())
+
+ipcMain.handle('projects:create', (_e, title: string, author: string, subtitle: string) => {
+  ensureDirs()
+  const p = createProject(title || 'Untitled', author || '', subtitle || '', 50000, 'drafting')
+  return p
+})
+
+ipcMain.handle('projects:open', (_e, pid: string) => {
+  const result = getProject(pid)
+  lastOpenProjectId = pid
+  logActivity(db(pid), pid, 'Project opened')
+  return result
+})
+
+ipcMain.handle('projects:update', (_e, pid: string, patch: any) => {
+  const d = db(pid)
+  const allowed = ['title', 'author', 'subtitle', 'current_stage', 'word_goal', 'isbn', 'copyright',
+    'check_cover', 'check_title', 'check_chapters', 'check_proofed']
+  const sets: string[] = []
+  const vals: any[] = []
+  for (const k of allowed) {
+    if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]) }
+  }
+  if (sets.length) {
+    sets.push('updated_at=?'); vals.push(nowIso(), pid)
+    d.prepare(`UPDATE projects SET ${sets.join(', ')} WHERE id=?`).run(...vals)
+  }
+  return getProject(pid)
+})
+
+ipcMain.handle('projects:delete', async (_e, pid: string) => {
+  closeProjectDb(pid)
+  const dir = projectDir(pid)
+  if (fs.existsSync(dir)) await shell.trashItem(dir)
+  if (lastOpenProjectId === pid) lastOpenProjectId = null
+  return true
+})
+
+ipcMain.handle('projects:rootPath', () => ROOT)
+
+// ---------- chapters ----------
+
+ipcMain.handle('chapters:create', (_e, pid: string, title: string) => {
+  const d = db(pid)
+  const max = d.prepare('SELECT COALESCE(MAX(order_index),-1) m FROM chapters WHERE project_id=?').get(pid) as any
+  const id = uid()
+  d.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?)`).run(id, pid, title || `Chapter ${(max.m as number) + 2}`, (max.m as number) + 1, '', 0, 'draft', nowIso(), nowIso())
+  logActivity(d, pid, 'Chapter added: ' + (title || ''))
+  return d.prepare('SELECT * FROM chapters WHERE id=?').get(id)
+})
+
+ipcMain.handle('chapters:update', (_e, pid: string, chapterId: string, patch: any) => {
+  const d = db(pid)
+  const ch = d.prepare('SELECT * FROM chapters WHERE id=?').get(chapterId) as any
+  if (!ch) throw new Error('Chapter not found')
+  const sets: string[] = []
+  const vals: any[] = []
+
+  // Version protection: keep prior content before overwriting (rate-limited)
+  if (patch.content_md !== undefined && patch.content_md !== ch.content_md) {
+    const last = d.prepare('SELECT * FROM versions WHERE chapter_id=? ORDER BY created_at DESC LIMIT 1').get(chapterId) as any
+    const differsFromLast = !last || last.content_md !== ch.content_md
+    const oldEnough = !last || (Date.now() - new Date(last.created_at).getTime()) > 60000
+    if (differsFromLast && oldEnough) {
+      d.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+        .run(uid(), chapterId, ch.content_md, nowIso(), 'autosave — before edit')
+    }
+    sets.push('content_md=?', 'word_count=?')
+    vals.push(patch.content_md, countWords(patch.content_md))
+  }
+  for (const k of ['title', 'status']) {
+    if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]) }
+  }
+  if (sets.length) {
+    sets.push('updated_at=?'); vals.push(nowIso(), chapterId)
+    d.prepare(`UPDATE chapters SET ${sets.join(', ')} WHERE id=?`).run(...vals)
+    d.prepare('UPDATE projects SET updated_at=? WHERE id=?').run(nowIso(), pid)
+  }
+  return d.prepare('SELECT * FROM chapters WHERE id=?').get(chapterId)
+})
+
+ipcMain.handle('chapters:delete', (_e, pid: string, chapterId: string) => {
+  const d = db(pid)
+  const ch = d.prepare('SELECT * FROM chapters WHERE id=?').get(chapterId) as any
+  if (ch) {
+    d.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+      .run(uid(), chapterId, ch.content_md, nowIso(), 'Before delete: ' + ch.title)
+  }
+  d.prepare('DELETE FROM chapters WHERE id=?').run(chapterId)
+  d.prepare('DELETE FROM comments WHERE chapter_id=?').run(chapterId)
+  d.prepare('DELETE FROM tracked_changes WHERE chapter_id=?').run(chapterId)
+  logActivity(d, pid, 'Chapter deleted')
+  return true
+})
+
+ipcMain.handle('chapters:reorder', (_e, pid: string, ids: string[]) => {
+  const d = db(pid)
+  const stmt = d.prepare('UPDATE chapters SET order_index=? WHERE id=?')
+  const tx = d.transaction(() => {
+    ids.forEach((id, i) => stmt.run(i, id))
+  })
+  tx()
+  return d.prepare('SELECT * FROM chapters WHERE project_id=? ORDER BY order_index').all(pid)
+})
+
+// ---------- versions ----------
+
+ipcMain.handle('versions:create', (_e, pid: string, chapterId: string, label: string) => {
+  const d = db(pid)
+  const ch = d.prepare('SELECT * FROM chapters WHERE id=?').get(chapterId) as any
+  if (!ch) throw new Error('Chapter not found')
+  const id = uid()
+  d.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+    .run(id, chapterId, ch.content_md, nowIso(), label || ch.title + ' — manual save')
+  logActivity(d, pid, 'Version saved: ' + ch.title)
+  return d.prepare('SELECT * FROM versions WHERE id=?').get(id)
+})
+
+ipcMain.handle('versions:list', (_e, pid: string, chapterId: string) => {
+  return db(pid).prepare('SELECT * FROM versions WHERE chapter_id=? ORDER BY created_at DESC').all(chapterId)
+})
+
+ipcMain.handle('versions:restore', (_e, pid: string, versionId: string) => {
+  const d = db(pid)
+  const v = d.prepare('SELECT * FROM versions WHERE id=?').get(versionId) as any
+  if (!v) throw new Error('Version not found')
+  const ch = d.prepare('SELECT * FROM chapters WHERE id=?').get(v.chapter_id) as any
+  if (ch) {
+    d.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+      .run(uid(), ch.id, ch.content_md, nowIso(), 'Before restore')
+  }
+  d.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
+    .run(v.content_md, countWords(v.content_md), nowIso(), v.chapter_id)
+  logActivity(d, pid, 'Version restored')
+  return d.prepare('SELECT * FROM chapters WHERE id=?').get(v.chapter_id)
+})
+
+// ---------- research ----------
+
+ipcMain.handle('research:list', (_e, pid: string) =>
+  db(pid).prepare('SELECT * FROM research WHERE project_id=? ORDER BY created_at DESC').all(pid))
+
+ipcMain.handle('research:add', (_e, pid: string, r: any) => {
+  const d = db(pid)
+  const id = uid()
+  d.prepare(`INSERT INTO research(id,project_id,title,content,source,tags,linked_chapter,created_at)
+    VALUES(?,?,?,?,?,?,?,?)`).run(id, pid, r.title || 'Untitled note', r.content || '', r.source || '',
+    Array.isArray(r.tags) ? r.tags.join(',') : (r.tags || ''), r.linked_chapter || null, nowIso())
+  logActivity(d, pid, 'Research note added')
+  return d.prepare('SELECT * FROM research WHERE id=?').get(id)
+})
+
+ipcMain.handle('research:update', (_e, pid: string, id: string, patch: any) => {
+  const d = db(pid)
+  const allowed = ['title', 'content', 'source', 'tags', 'linked_chapter']
+  const sets: string[] = []
+  const vals: any[] = []
+  for (const k of allowed) {
+    if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(Array.isArray(patch[k]) ? patch[k].join(',') : patch[k]) }
+  }
+  if (sets.length) { vals.push(id); d.prepare(`UPDATE research SET ${sets.join(', ')} WHERE id=?`).run(...vals) }
+  return d.prepare('SELECT * FROM research WHERE id=?').get(id)
+})
+
+ipcMain.handle('research:delete', (_e, pid: string, id: string) => {
+  db(pid).prepare('DELETE FROM research WHERE id=?').run(id)
+  return true
+})
+
+// ---------- glossary ----------
+
+ipcMain.handle('glossary:list', (_e, pid: string) =>
+  db(pid).prepare('SELECT * FROM glossary WHERE project_id=? ORDER BY term COLLATE NOCASE').all(pid))
+
+ipcMain.handle('glossary:add', (_e, pid: string, term: string, definition: string) => {
+  const d = db(pid)
+  const id = uid()
+  d.prepare('INSERT INTO glossary(id,project_id,term,definition) VALUES(?,?,?,?)').run(id, pid, term, definition || '')
+  return d.prepare('SELECT * FROM glossary WHERE id=?').get(id)
+})
+
+ipcMain.handle('glossary:delete', (_e, pid: string, id: string) => {
+  db(pid).prepare('DELETE FROM glossary WHERE id=?').run(id)
+  return true
+})
+
+// ---------- comments ----------
+
+ipcMain.handle('comments:list', (_e, pid: string) =>
+  db(pid).prepare(`SELECT c.* FROM comments c JOIN chapters ch ON ch.id=c.chapter_id
+    WHERE ch.project_id=? ORDER BY c.created_at DESC`).all(pid))
+
+ipcMain.handle('comments:add', (_e, pid: string, chapterId: string, text: string, anchorText: string) => {
+  const d = db(pid)
+  const id = uid()
+  d.prepare('INSERT INTO comments(id,chapter_id,text,anchor_text,resolved,created_at) VALUES(?,?,?,?,0,?)')
+    .run(id, chapterId, text, anchorText || '', nowIso())
+  logActivity(d, pid, 'Comment added')
+  return d.prepare('SELECT * FROM comments WHERE id=?').get(id)
+})
+
+ipcMain.handle('comments:resolve', (_e, pid: string, id: string, resolved: boolean) => {
+  db(pid).prepare('UPDATE comments SET resolved=? WHERE id=?').run(resolved ? 1 : 0, id)
+  return true
+})
+
+ipcMain.handle('comments:delete', (_e, pid: string, id: string) => {
+  db(pid).prepare('DELETE FROM comments WHERE id=?').run(id)
+  return true
+})
+
+// ---------- tracked changes ----------
+
+ipcMain.handle('tracked:list', (_e, pid: string) =>
+  db(pid).prepare(`SELECT t.* FROM tracked_changes t JOIN chapters ch ON ch.id=t.chapter_id
+    WHERE ch.project_id=? ORDER BY t.created_at DESC`).all(pid))
+
+ipcMain.handle('tracked:add', (_e, pid: string, chapterId: string, oldText: string, newText: string) => {
+  const d = db(pid)
+  const id = uid()
+  d.prepare('INSERT INTO tracked_changes(id,chapter_id,old_text,new_text,status,created_at) VALUES(?,?,?,?,?,?)')
+    .run(id, chapterId, oldText, newText, 'pending', nowIso())
+  logActivity(d, pid, 'Edit suggested')
+  return d.prepare('SELECT * FROM tracked_changes WHERE id=?').get(id)
+})
+
+ipcMain.handle('tracked:setStatus', (_e, pid: string, id: string, status: string, apply: boolean) => {
+  const d = db(pid)
+  const tc = d.prepare('SELECT * FROM tracked_changes WHERE id=?').get(id) as any
+  if (!tc) throw new Error('Tracked change not found')
+  if (apply && status === 'accepted') {
+    const ch = d.prepare('SELECT * FROM chapters WHERE id=?').get(tc.chapter_id) as any
+    if (ch && tc.old_text && ch.content_md.includes(tc.old_text)) {
+      const updated = ch.content_md.replace(tc.old_text, tc.new_text)
+      d.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+        .run(uid(), ch.id, ch.content_md, nowIso(), 'Before accepted edit')
+      d.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
+        .run(updated, countWords(updated), nowIso(), ch.id)
+    }
+  }
+  d.prepare('UPDATE tracked_changes SET status=? WHERE id=?').run(status, id)
+  logActivity(d, pid, 'Edit ' + status)
+  return true
+})
+
+ipcMain.handle('tracked:delete', (_e, pid: string, id: string) => {
+  db(pid).prepare('DELETE FROM tracked_changes WHERE id=?').run(id)
+  return true
+})
+
+// ---------- publishing ----------
+
+ipcMain.handle('publishing:list', (_e, pid: string) =>
+  db(pid).prepare('SELECT * FROM publishing WHERE project_id=?').all(pid))
+
+ipcMain.handle('publishing:set', (_e, pid: string, format: string, status: string, notes: string) => {
+  const d = db(pid)
+  const row = d.prepare('SELECT * FROM publishing WHERE project_id=? AND format=?').get(pid, format) as any
+  if (row) d.prepare('UPDATE publishing SET status=?, notes=?, updated_at=? WHERE id=?').run(status, notes || '', nowIso(), row.id)
+  else d.prepare('INSERT INTO publishing(id,project_id,format,status,notes,updated_at) VALUES(?,?,?,?,?,?)')
+    .run(uid(), pid, format, status, notes || '', nowIso())
+  return true
+})
+
+// ---------- activity ----------
+
+ipcMain.handle('activity:list', (_e, pid: string, limit: number) =>
+  db(pid).prepare('SELECT * FROM activity WHERE project_id=? ORDER BY created_at DESC LIMIT ?').all(pid, limit || 15))
+
+// ---------- search ----------
+
+ipcMain.handle('search:query', (_e, pid: string, q: string) => {
+  const d = db(pid)
+  const like = `%${q}%`
+  const chapters = d.prepare(`SELECT id,title,order_index FROM chapters WHERE project_id=? AND (title LIKE ? OR content_md LIKE ?) ORDER BY order_index`).all(pid, like, like)
+  const research = d.prepare(`SELECT id,title,tags FROM research WHERE project_id=? AND (title LIKE ? OR content LIKE ? OR tags LIKE ?)`).all(pid, like, like, like)
+  const glossary = d.prepare(`SELECT id,term FROM glossary WHERE project_id=? AND (term LIKE ? OR definition LIKE ?)`).all(pid, like, like)
+  // per-chapter match lines
+  const matches: any[] = []
+  for (const c of d.prepare('SELECT id,title,content_md FROM chapters WHERE project_id=?').all(pid) as any[]) {
+    if (!q) continue
+    const lower = (c.content_md || '').toLowerCase()
+    const ql = q.toLowerCase()
+    let idx = lower.indexOf(ql)
+    let n = 0
+    while (idx >= 0 && n < 5) {
+      matches.push({ chapter_id: c.id, chapter: c.title, snippet: (c.content_md || '').slice(Math.max(0, idx - 40), idx + q.length + 60) })
+      idx = lower.indexOf(ql, idx + ql.length)
+      n++
+    }
+  }
+  return { chapters, research, glossary, matches }
+})
+
+// ---------- backup & restore ----------
+
+ipcMain.handle('backup:create', (_e, pid: string, label: string | null) => {
+  const p = createBackup(pid, label)
+  logActivity(db(pid), pid, 'Backup created: ' + path.basename(p))
+  return p
+})
+
+ipcMain.handle('backup:list', () => listBackups())
+
+ipcMain.handle('backup:delete', (_e, backupPath: string) => {
+  if (!backupPath.includes('backups')) throw new Error('Refusing to delete outside backups folder')
+  fs.unlinkSync(backupPath)
+  return true
+})
+
+ipcMain.handle('backup:restore', (_e, zipPath: string) => {
+  const r = restoreBackup(zipPath)
+  return getProject(r.projectId)
+})
+
+// ---------- exports ----------
+
+ipcMain.handle('export:docx', async (_e, pid: string, chapterId: string | null, saveAs: boolean) => {
+  const { project } = getProject(pid)
+  const buf = await buildDocx(pid, chapterId)
+  let target: string | null = null
+  if (saveAs) {
+    const r = await dialog.showSaveDialog(win!, {
+      defaultPath: (chapterId ? project.title + ' - chapter' : project.title + ' - whole book') + '.docx',
+      filters: [{ name: 'Word document', extensions: ['docx'] }],
+    })
+    if (r.canceled || !r.filePath) return null
+    target = r.filePath
+  } else {
+    const dir = path.join(projectDir(pid), 'exports')
+    fs.mkdirSync(dir, { recursive: true })
+    target = path.join(dir, (chapterId ? 'chapter-' + chapterId.slice(-6) : slugSafe(project.title) + '-whole-book') + '.docx')
+  }
+  fs.writeFileSync(target, buf)
+  logActivity(db(pid), pid, 'DOCX exported')
+  return target
+})
+
+ipcMain.handle('export:pdf', async (_e, pid: string, saveAs: boolean) => {
+  const { project } = getProject(pid)
+  const buf = await buildPdf(pid)
+  let target: string | null = null
+  if (saveAs) {
+    const r = await dialog.showSaveDialog(win!, {
+      defaultPath: project.title + '.pdf',
+      filters: [{ name: 'PDF', extensions: ['pdf'] }],
+    })
+    if (r.canceled || !r.filePath) return null
+    target = r.filePath
+  } else {
+    const dir = path.join(projectDir(pid), 'exports')
+    fs.mkdirSync(dir, { recursive: true })
+    target = path.join(dir, slugSafe(project.title) + '.pdf')
+  }
+  fs.writeFileSync(target, buf)
+  logActivity(db(pid), pid, 'PDF exported')
+  return target
+})
+
+ipcMain.handle('export:markdown', (_e, pid: string, saveAs: boolean) => {
+  const { project, chapters } = getProject(pid)
+  const md = bookToMarkdown(project, chapters)
+  let target: string | null = null
+  if (saveAs) {
+    target = null // resolved below via sync dialog is not possible; use exports dir
+  }
+  const dir = path.join(projectDir(pid), 'exports')
+  fs.mkdirSync(dir, { recursive: true })
+  target = path.join(dir, slugSafe(project.title) + '.md')
+  fs.writeFileSync(target, md, 'utf8')
+  logActivity(db(pid), pid, 'Markdown exported')
+  return target
+})
+
+ipcMain.handle('export:json', (_e, pid: string) => {
+  const { project } = getProject(pid)
+  const dir = path.join(projectDir(pid), 'exports')
+  fs.mkdirSync(dir, { recursive: true })
+  const target = path.join(dir, slugSafe(project.title) + '-full-dump.json')
+  fs.writeFileSync(target, buildJsonDump(pid), 'utf8')
+  logActivity(db(pid), pid, 'Project JSON exported')
+  return target
+})
+
+ipcMain.handle('exports:list', (_e, pid: string) => {
+  const dir = path.join(projectDir(pid), 'exports')
+  if (!fs.existsSync(dir)) return []
+  return fs.readdirSync(dir).map(f => {
+    const st = fs.statSync(path.join(dir, f))
+    return { file: f, path: path.join(dir, f), size: st.size, created: st.mtime.toISOString() }
+  }).sort((a, b) => b.created.localeCompare(a.created))
+})
+
+ipcMain.handle('shell:showInFolder', (_e, p: string) => { shell.showItemInFolder(p); return true })
+ipcMain.handle('shell:openPath', (_e, p: string) => shell.openPath(p))
+
+// ---------- migration from Phase 0 localStorage ----------
+
+ipcMain.handle('migrate:import', (_e, payload: any) => {
+  ensureDirs()
+  const created: string[] = []
+  for (const p of payload.projects || []) {
+    const proj = createProject(p.title || 'Imported project', p.author || '', p.subtitle || '', p.word_goal || 50000, p.current_stage || 'drafting', p.created_at)
+    const d = db(proj.project.id)
+    const chapters = (payload.chapters || []).filter((c: any) => c.project_id === p.id)
+    chapters.forEach((c: any, i: number) => {
+      d.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?)`).run(uid(), proj.project.id, c.title || `Chapter ${i + 1}`, i, c.content_md || '',
+        countWords(c.content_md || ''), c.status || 'draft', c.created_at || nowIso(), c.updated_at || nowIso())
+    })
+    for (const v of (payload.versions || []).filter((v: any) => chapters.some((c: any) => c.id === v.chapter_id))) {
+      const idx = chapters.findIndex((c: any) => c.id === v.chapter_id)
+      if (idx >= 0) {
+        const newId = (d.prepare('SELECT id FROM chapters WHERE project_id=? ORDER BY order_index LIMIT 1 OFFSET ?').get(proj.project.id, idx) as any)?.id
+        if (newId) d.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+          .run(uid(), newId, v.content_md || '', v.created_at || nowIso(), v.label || 'imported')
+      }
+    }
+    created.push(proj.project.id)
+  }
+  return created
+})
+
+// ---------- local AI (Ollama on localhost only, opt-in) ----------
+
+ipcMain.handle('ai:check', async () => {
+  try {
+    const res = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(1500) })
+    if (!res.ok) return { connected: false, models: [] }
+    const j = await res.json()
+    return { connected: true, models: (j.models || []).map((m: any) => m.name) }
+  } catch {
+    return { connected: false, models: [] }
+  }
+})
+
+ipcMain.handle('ai:suggest', async (_e, text: string, model: string) => {
+  try {
+    const res = await fetch('http://127.0.0.1:11434/api/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: model || 'llama3.2:3b',
+        prompt: `You are a writing assistant. Analyze the following passage and give up to 3 short, concrete improvement suggestions. Reply as a plain list, one suggestion per line, no preamble.\n\nPassage:\n${text.slice(0, 4000)}`,
+        stream: false,
+      }),
+      signal: AbortSignal.timeout(60000),
+    })
+    if (!res.ok) return { ok: false, suggestions: [], message: 'Local AI not connected' }
+    const j = await res.json()
+    const lines = String(j.response || '').split('\n').map((l: string) => l.replace(/^[-*\d.\s]+/, '').trim()).filter((l: string) => l.length > 8).slice(0, 3)
+    return { ok: true, suggestions: lines, message: '' }
+  } catch {
+    return { ok: false, suggestions: [], message: 'Local AI not connected' }
+  }
+})
+
+function slugSafe(s: string): string {
+  return (s || 'manuscript').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'manuscript'
+}

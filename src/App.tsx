@@ -1,67 +1,342 @@
-import { useEffect, useMemo, useState } from 'react'
-import { loadState, saveState, countWords } from './lib/db'
-import type { Project, Chapter } from './types'
-const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36)
-export default function App(){
-  const [state,setState]=useState<any>(()=>loadState())
-  const [projectId,setProjectId]=useState<string|null>(null)
-  const [chapterId,setChapterId]=useState<string|null>(null)
-  const [search,setSearch]=useState('')
-  const [status,setStatus]=useState('Saved')
-  const [showVersions,setShowVersions]=useState(false)
-  useEffect(()=>{saveState(state)},[state])
-  const projects:Project[]=state.projects||[]
-  const versions:any[] = state.versions||[]
-  const chapters:Chapter[]=useMemo(()=> (state.chapters||[]).filter((c:Chapter)=>c.project_id===projectId).sort((a:Chapter,b:Chapter)=>a.order_index-b.order_index),[state,projectId])
-  const currentProject=projects.find(p=>p.id===projectId)
-  const currentChapter=chapters.find(c=>c.id===chapterId)
-  const filtered = search ? chapters.filter(c=>(c.title+c.content_md).toLowerCase().includes(search.toLowerCase())) : chapters
-  const totalWords = chapters.reduce((s,c)=>s+(c.word_count||0),0)
-  function createProject(){
-    const title=prompt('Project title?','TWO DIRECTIONS IN A PERSON')||'Untitled'
-    const p:Project={id:uid(),title,author:'Emmanuel Kodjoe',subtitle:'',created_at:new Date().toISOString(),updated_at:new Date().toISOString(),current_stage:'drafting',word_goal:50000}
-    setState((s:any)=>({...s,projects:[...(s.projects||[]),p]})); setProjectId(p.id)
+import { useCallback, useEffect, useState } from 'react'
+import type { Project, Chapter, ResearchNote, GlossaryTerm, Comment, TrackedChange, Activity, BackupInfo, ExportInfo, SearchResult } from './types'
+import { api } from './lib/db'
+import Sidebar from './components/Sidebar'
+import Dashboard from './components/Dashboard'
+import Editor from './components/Editor'
+import ResearchPanel from './components/ResearchPanel'
+import GlossaryPanel from './components/GlossaryPanel'
+import CommentsPanel from './components/CommentsPanel'
+import PublishingPanel from './components/PublishingPanel'
+import { isEnabled, setEnabled, checkConnection, getModel, setModel } from './lib/localAi'
+
+type Tab = 'dashboard' | 'search' | 'research' | 'glossary' | 'editing' | 'publishing' | 'settings'
+
+const TABS: { key: Tab; label: string }[] = [
+  { key: 'dashboard', label: 'Dashboard' },
+  { key: 'search', label: 'Search' },
+  { key: 'research', label: 'Research' },
+  { key: 'glossary', label: 'Glossary' },
+  { key: 'editing', label: 'Review' },
+  { key: 'publishing', label: 'Publish' },
+  { key: 'settings', label: 'Settings' },
+]
+
+const LEGACY_KEY = 'eljohn-manuscript-v1'
+const SAVED_SEARCHES_KEY = 'eljohn-saved-searches'
+
+function loadLegacy(): any | null {
+  try {
+    const s = JSON.parse(localStorage.getItem(LEGACY_KEY) || 'null')
+    if (s && Array.isArray(s.projects) && s.projects.length > 0) return s
+  } catch { /* none */ }
+  return null
+}
+
+export default function App() {
+  const [projects, setProjects] = useState<Project[]>([])
+  const [projectId, setProjectId] = useState<string | null>(null)
+  const [project, setProject] = useState<Project | null>(null)
+  const [chapters, setChapters] = useState<Chapter[]>([])
+  const [chapterId, setChapterId] = useState<string | null>(null)
+  const [tab, setTab] = useState<Tab>('dashboard')
+  const [focusMode, setFocusMode] = useState(false)
+  const [chapterFilter, setChapterFilter] = useState('')
+
+  const [notes, setNotes] = useState<ResearchNote[]>([])
+  const [terms, setTerms] = useState<GlossaryTerm[]>([])
+  const [comments, setComments] = useState<Comment[]>([])
+  const [tracked, setTracked] = useState<TrackedChange[]>([])
+  const [activity, setActivity] = useState<Activity[]>([])
+  const [backups, setBackups] = useState<BackupInfo[]>([])
+  const [exports, setExports] = useState<ExportInfo[]>([])
+
+  const [globalQuery, setGlobalQuery] = useState('')
+  const [results, setResults] = useState<SearchResult | null>(null)
+  const [savedSearches, setSavedSearches] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem(SAVED_SEARCHES_KEY) || '[]') } catch { return [] }
+  })
+
+  const [legacy, setLegacy] = useState<any | null>(() => loadLegacy())
+  const [migrating, setMigrating] = useState(false)
+  const [aiOn, setAiOn] = useState(() => isEnabled())
+  const [aiModels, setAiModels] = useState<string[]>([])
+  const [aiModel, setAiModel] = useState(() => getModel())
+  const [rootPath, setRootPath] = useState('')
+
+  useEffect(() => {
+    api.listProjects().then(setProjects).catch(e => console.error(e))
+    api.rootPath().then(setRootPath).catch(() => {})
+  }, [])
+
+  const refreshProject = useCallback(async () => {
+    if (!projectId) return
+    const book = await api.openProject(projectId)
+    setProject(book.project)
+    setChapters(book.chapters)
+    setProjectId(book.project.id)
+  }, [projectId])
+
+  const refreshLists = useCallback(async () => {
+    if (!projectId) return
+    const [n, g, c, t, a, b, x] = await Promise.all([
+      api.listResearch(projectId), api.listGlossary(projectId), api.listComments(projectId),
+      api.listTracked(projectId), api.listActivity(projectId, 15), api.listBackups(), api.listExports(projectId),
+    ])
+    setNotes(n); setTerms(g); setComments(c); setTracked(t); setActivity(a); setBackups(b); setExports(x)
+  }, [projectId])
+
+  const refreshAll = useCallback(async () => {
+    await refreshProject()
+    await refreshLists()
+  }, [refreshProject, refreshLists])
+
+  async function selectProject(id: string) {
+    setProjectId(id)
+    setChapterId(null)
+    setProject(null)
+    setChapters([])
+    const book = await api.openProject(id)
+    setProject(book.project)
+    setChapters(book.chapters)
+    await refreshLists()
   }
-  function deleteProject(id:string){ if(!confirm('Delete this project and all its chapters?'))return; setState((s:any)=>({...s,projects:(s.projects||[]).filter((p:Project)=>p.id!==id),chapters:(s.chapters||[]).filter((c:Chapter)=>c.project_id!==id)})); if(projectId===id){setProjectId(null);setChapterId(null)} }
-  function addChapter(){
-    if(!projectId)return
-    const c:Chapter={id:uid(),project_id:projectId,title:`Chapter ${chapters.length+1}`,order_index:chapters.length,content_md:'',word_count:0,status:'draft',created_at:new Date().toISOString(),updated_at:new Date().toISOString()}
-    setState((s:any)=>({...s,chapters:[...(s.chapters||[]),c]})); setChapterId(c.id)
+
+  async function refreshProjects() {
+    setProjects(await api.listProjects())
   }
-  function deleteChapter(id:string){ if(!confirm('Delete this chapter? A version is kept.'))return; const ch=(state.chapters||[]).find((c:Chapter)=>c.id===id); if(ch) setState((s:any)=>({...s,versions:[...(s.versions||[]),{id:uid(),chapter_id:id,content_md:ch.content_md,created_at:new Date().toISOString(),label:'Before delete: '+ch.title}]})); setState((s:any)=>({...s,chapters:(s.chapters||[]).filter((c:Chapter)=>c.id!==id)})); if(chapterId===id)setChapterId(null) }
-  function moveChapter(id:string,dir:number){
-    const list=[...chapters]; const i=list.findIndex(c=>c.id===id); const j=i+dir; if(i<0||j<0||j>=list.length)return; [list[i],list[j]]=[list[j],list[i]];
-    const order:Record<string,number>={}; list.forEach((c,idx)=>order[c.id]=idx)
-    setState((s:any)=>({...s,chapters:(s.chapters||[]).map((c:Chapter)=> c.project_id===projectId?{...c,order_index:order[c.id]??c.order_index}:c)}))
+
+  async function newProject() {
+    const title = prompt('Project title?', 'Untitled Book')
+    if (!title) return
+    const author = prompt('Author name?', 'Emmanuel Kodjoe') || ''
+    const p = await api.createProject(title.trim(), author.trim(), '')
+    await refreshProjects()
+    await selectProject((p as any).project.id)
   }
-  function updateChapter(text:string){
-    if(!chapterId)return; setStatus('Saving...')
-    setState((s:any)=>({...s,chapters:(s.chapters||[]).map((c:Chapter)=>c.id===chapterId?{...c,content_md:text,word_count:countWords(text),updated_at:new Date().toISOString()}:c)}))
-    setTimeout(()=>setStatus('Saved • '+new Date().toLocaleTimeString()),300)
+
+  async function deleteProject(id: string) {
+    await api.deleteProject(id)
+    if (projectId === id) { setProjectId(null); setProject(null); setChapters([]); setChapterId(null) }
+    refreshProjects()
   }
-  function saveVersion(){
-    if(!currentChapter)return; setState((s:any)=>({...s,versions:[...(s.versions||[]),{id:uid(),chapter_id:currentChapter.id,content_md:currentChapter.content_md,created_at:new Date().toISOString(),label:currentChapter.title+' — manual save'}]})); alert('Version saved.')
+
+  const chapterCallbacks = {
+    onSelect: (id: string) => { setChapterId(id); setTab('dashboard') },
+    onAdd: async () => {
+      if (!projectId) return
+      const c = await api.createChapter(projectId, '')
+      setChapters(await (async () => (await api.openProject(projectId)).chapters)())
+      setChapterId((c as any).id)
+    },
+    onRename: async (id: string, title: string) => {
+      await api.updateChapter(projectId!, id, { title })
+      refreshProject()
+    },
+    onDelete: async (id: string) => {
+      await api.deleteChapter(projectId!, id)
+      if (chapterId === id) setChapterId(null)
+      refreshProject()
+    },
+    onMove: async (id: string, dir: number) => {
+      const ids = chapters.map(c => c.id)
+      const i = ids.indexOf(id)
+      const j = i + dir
+      if (i < 0 || j < 0 || j >= ids.length) return
+      ;[ids[i], ids[j]] = [ids[j], ids[i]]
+      setChapters(await api.reorderChapters(projectId!, ids))
+    },
   }
-  function restoreVersion(v:any){ if(!confirm('Restore this version? Current text will be kept as a version.'))return; if(currentChapter) setState((s:any)=>({...s,versions:[...(s.versions||[]),{id:uid(),chapter_id:currentChapter.id,content_md:currentChapter.content_md,created_at:new Date().toISOString(),label:'Before restore'}],chapters:(s.chapters||[]).map((c:Chapter)=>c.id===currentChapter.id?{...c,content_md:v.content_md,word_count:countWords(v.content_md)}:c)})) }
-  function exportProject(){
-    const blob=new Blob([JSON.stringify(state,null,2)],{type:'application/json'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=(currentProject?.title||'eljohn-manuscript')+'.json'; a.click()
+
+  // ---- global search ----
+  async function doSearch(q: string) {
+    setGlobalQuery(q)
+    if (!projectId || !q.trim()) { setResults(null); return }
+    setResults(await api.search(projectId, q))
   }
-  function exportMarkdown(){
-    if(!currentProject)return; const md=`# ${currentProject.title}\n\n${chapters.map(c=>`## ${c.title}\n\n${c.content_md}`).join('\n\n')}`; const blob=new Blob([md],{type:'text/markdown'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=(currentProject.title||'book')+'.md'; a.click()
+  function saveSearch() {
+    if (!globalQuery.trim()) return
+    const next = Array.from(new Set([globalQuery.trim(), ...savedSearches])).slice(0, 10)
+    setSavedSearches(next)
+    localStorage.setItem(SAVED_SEARCHES_KEY, JSON.stringify(next))
   }
-  function importBackup(e:any){ const f=e.target.files?.[0]; if(!f)return; const r=new FileReader(); r.onload=()=>{ try{ const d=JSON.parse(String(r.result)); if(!d.projects) throw new Error('Not an Eljohn backup'); if(confirm('Replace current data with this backup?')){ setState(d); setProjectId(null); setChapterId(null)} }catch(err){ alert('Could not read backup: '+err) } }; r.readAsText(f) }
-  return (<div className="layout"><aside className="sidebar"><h1>Eljohn<br/>Manuscript</h1><p className="tag">Local-only • Offline-first • Phase 0</p>
-    <button onClick={createProject}>+ New Project</button>
-    <input placeholder="Search chapters..." value={search} onChange={e=>setSearch(e.target.value)} />
-    <h3>Projects</h3>{projects.map(p=><div key={p.id} className={p.id===projectId?'item active':'item'}><span onClick={()=>{setProjectId(p.id);setChapterId(null)}}>{p.title}</span><button className="mini" onClick={()=>deleteProject(p.id)}>✕</button></div>)}
-    {currentProject && <><h3>Chapters — {totalWords.toLocaleString()} words</h3><button onClick={addChapter}>+ Add Chapter</button>
-    {filtered.map(c=><div key={c.id} className={c.id===chapterId?'item active':'item'}><span onClick={()=>setChapterId(c.id)}>{c.title} <small>{c.word_count}w • {c.status}</small></span><span><button className="mini" onClick={()=>moveChapter(c.id,-1)}>↑</button><button className="mini" onClick={()=>moveChapter(c.id,1)}>↓</button><button className="mini" onClick={()=>deleteChapter(c.id)}>✕</button></span></div>)}
-    <button onClick={exportProject}>Export Project JSON (Backup)</button><button onClick={exportMarkdown}>Export Book (.md)</button><label className="filebtn">Restore Backup (JSON)<input type="file" accept=".json" hidden onChange={importBackup}/></label></>}
-  </aside><main className="main">
-    {!currentProject && <div className="empty"><h2>Welcome to Eljohn Manuscript</h2><p>Create a project. Everything stays on this machine.</p><button onClick={createProject}>Create Your First Project</button></div>}
-    {currentProject && !currentChapter && <div className="empty"><h2>{currentProject.title}</h2><p>{chapters.length} chapters • {totalWords.toLocaleString()} words • Goal {currentProject.word_goal.toLocaleString()}</p><button onClick={addChapter}>Add Chapter</button></div>}
-    {currentChapter && <><div className="topbar"><input value={currentChapter.title} onChange={e=>setState((s:any)=>({...s,chapters:(s.chapters||[]).map((c:Chapter)=>c.id===chapterId?{...c,title:e.target.value}:c)}))} /><select value={currentChapter.status} onChange={e=>setState((s:any)=>({...s,chapters:(s.chapters||[]).map((c:Chapter)=>c.id===chapterId?{...c,status:e.target.value}:c)}))}><option value="draft">draft</option><option value="in-review">in-review</option><option value="revised">revised</option><option value="final">final</option></select><button onClick={saveVersion}>Save Version (Ctrl+S)</button><button onClick={()=>setShowVersions(!showVersions)}>Versions ({versions.filter((v:any)=>v.chapter_id===chapterId).length})</button><span>{status} • {currentChapter.word_count} words</span></div>
-    {showVersions && <div className="versions">{versions.filter((v:any)=>v.chapter_id===chapterId).slice().reverse().map((v:any)=><div key={v.id}>{v.label} — {new Date(v.created_at).toLocaleString()} <button onClick={()=>restoreVersion(v)}>Restore</button></div>)}{versions.filter((v:any)=>v.chapter_id===chapterId).length===0 && <div>No versions yet.</div>}</div>}
-    <textarea value={currentChapter.content_md} onChange={e=>updateChapter(e.target.value)} placeholder="Write here... Markdown supported. Autosaves as you type." /></>}
-  </main></div>)
+
+  // ---- settings ----
+  async function toggleAi(on: boolean) {
+    setEnabled(on)
+    setAiOn(on)
+    if (on) {
+      const conn = await checkConnection()
+      setAiModels(conn.models)
+      if (conn.models.length && !getModel()) { setModel(conn.models[0]); setAiModel(conn.models[0]) }
+    }
+  }
+
+  // ---- migration ----
+  async function doMigrate() {
+    if (!legacy) return
+    setMigrating(true)
+    try {
+      const ids: string[] = await api.migrateImport(legacy)
+      localStorage.removeItem(LEGACY_KEY)
+      setLegacy(null)
+      await refreshProjects()
+      if (ids.length > 0) await selectProject(ids[0])
+    } finally {
+      setMigrating(false)
+    }
+  }
+
+  const chapter = chapters.find(c => c.id === chapterId) || null
+  const totalWords = chapters.reduce((s, c) => s + (c.word_count || 0), 0)
+
+  return (
+    <div className="layout">
+      <Sidebar
+        projects={projects}
+        projectId={projectId}
+        chapters={chapters}
+        chapterId={chapterId}
+        search={chapterFilter}
+        focusMode={focusMode}
+        totalWords={totalWords}
+        onSearch={setChapterFilter}
+        onSelectProject={selectProject}
+        onNewProject={newProject}
+        onDeleteProject={deleteProject}
+        chapterCallbacks={chapterCallbacks}
+        onToggleFocus={() => setFocusMode(!focusMode)}
+        onOpenSettings={() => setTab('settings')}
+      />
+
+      <main className="main">
+        {legacy && (
+          <div className="banner">
+            Phase 0 local data found ({legacy.projects.length} project(s)).
+            <button className="mini" disabled={migrating} onClick={doMigrate}>{migrating ? 'Importing...' : 'Import into SQLite'}</button>
+            <button className="mini" onClick={() => { localStorage.removeItem(LEGACY_KEY); setLegacy(null) }}>Discard</button>
+          </div>
+        )}
+
+        {!project && (
+          <div className="empty">
+            <h2>Welcome to Eljohn Manuscript</h2>
+            <p>Create a project. Everything stays on this machine in SQLite under:</p>
+            <code>{rootPath || '~/EljohnManuscript'}</code>
+            <p className="muted">No cloud. No accounts. No external AI. Your words, your files, your exports.</p>
+            <button className="primary" onClick={newProject}>Create Your First Project</button>
+          </div>
+        )}
+
+        {project && (
+          <div className="workspace">
+            <div className="center-col">
+              {chapter ? (
+                <Editor
+                  project={project}
+                  chapter={chapter}
+                  projectWords={totalWords}
+                  glossary={terms}
+                  onChanged={refreshAll}
+                  focusMode={focusMode}
+                  onToggleFocus={() => setFocusMode(!focusMode)}
+                />
+              ) : (
+                <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll} />
+              )}
+            </div>
+
+            <div className="dock">
+              <div className="tabs">
+                {TABS.map(t => (
+                  <button key={t.key} className={t.key === tab ? 'tab active' : 'tab'} onClick={() => setTab(t.key)}>{t.label}</button>
+                ))}
+              </div>
+              <div className="dock-body">
+                {tab === 'dashboard' && <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll} />}
+                {tab === 'search' && (
+                  <div className="panel">
+                    <h2>Search</h2>
+                    <div className="row">
+                      <input
+                        className="search"
+                        placeholder="Search chapters, research, glossary..."
+                        value={globalQuery}
+                        onChange={e => doSearch(e.target.value)}
+                      />
+                      <button className="mini" onClick={saveSearch}>Save search</button>
+                    </div>
+                    {savedSearches.length > 0 && (
+                      <div className="tags">
+                        {savedSearches.map(s => <span key={s} className="tagchip clickable" onClick={() => doSearch(s)}>{s}</span>)}
+                      </div>
+                    )}
+                    {results && (
+                      <>
+                        <h3>Chapters ({results.chapters.length})</h3>
+                        {results.chapters.map(c => (
+                          <div key={c.id} className="file-row">
+                            <span className="clickable" onClick={() => { setChapterId(c.id); setTab('dashboard') }}>{c.title}</span>
+                          </div>
+                        ))}
+                        <h3>Matches ({results.matches.length})</h3>
+                        {results.matches.map((m, i) => (
+                          <div key={i} className="file-row">
+                            <span className="clickable" onClick={() => { setChapterId(m.chapter_id); setTab('dashboard') }}>
+                              <b>{m.chapter}</b>: ...{m.snippet}...
+                            </span>
+                          </div>
+                        ))}
+                        <h3>Research ({results.research.length})</h3>
+                        {results.research.map(r => <div key={r.id} className="file-row"><span>{r.title}</span><small>{r.tags}</small></div>)}
+                        <h3>Glossary ({results.glossary.length})</h3>
+                        {results.glossary.map(g => <div key={g.id} className="file-row"><span>{g.term}</span></div>)}
+                      </>
+                    )}
+                  </div>
+                )}
+                {tab === 'research' && (
+                  <ResearchPanel projectId={project.id} chapters={chapters} notes={notes} onChanged={refreshLists}
+                    onJumpToChapter={id => { setChapterId(id); setTab('dashboard') }} />
+                )}
+                {tab === 'glossary' && <GlossaryPanel projectId={project.id} terms={terms} onChanged={refreshLists} />}
+                {tab === 'editing' && (
+                  <CommentsPanel projectId={project.id} chapters={chapters} comments={comments} tracked={tracked}
+                    onChanged={refreshAll} onJumpToChapter={id => { setChapterId(id); setTab('dashboard') }} />
+                )}
+                {tab === 'publishing' && (
+                  <PublishingPanel project={project} chapters={chapters} backups={backups} exports={exports}
+                    onChanged={refreshAll} onRefreshArtifacts={refreshLists} />
+                )}
+                {tab === 'settings' && (
+                  <div className="panel">
+                    <h2>Settings</h2>
+                    <h3>Local AI (off by default)</h3>
+                    <label className="check-row">
+                      <input type="checkbox" checked={aiOn} onChange={e => toggleAi(e.target.checked)} />
+                      Enable local AI suggestions (Ollama on this machine only)
+                    </label>
+                    <p className="muted">
+                      When enabled, the app talks only to <code>127.0.0.1:11434</code> (Ollama). Suggestions are shown with
+                      Accept/Dismiss — nothing is ever applied automatically. If no model is running you see
+                      "Local AI not connected" and nothing else happens.
+                    </p>
+                    {aiOn && (
+                      <label>Model
+                        <input value={aiModel} onChange={e => setModel(e.target.value)} placeholder="llama3.2:3b" list="ai-models" />
+                      </label>
+                    )}
+                    <datalist id="ai-models">{aiModels.map(m => <option key={m} value={m} />)}</datalist>
+                    <h3>Storage</h3>
+                    <p className="muted">Data root: <code>{rootPath}</code></p>
+                    <p className="muted">One project = one folder + one SQLite database. Backups live in <code>backups/</code>.</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  )
 }
