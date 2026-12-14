@@ -4,3 +4,14 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+asarUnpack:
+  - node_modules/better-sqlite3/**/*
+win:
+  target:
+    - nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Eljohn Manuscript
