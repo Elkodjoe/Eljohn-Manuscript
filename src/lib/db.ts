@@ -64,6 +64,8 @@ export const api = {
   listExports: (pid: string) => ipc()('exports:list', pid),
   showInFolder: (p: string) => ipc()('shell:showInFolder', p),
   openPath: (p: string) => ipc()('shell:openPath', p),
+  readClipboard: () => ipc()('clipboard:readText'),
+  writeClipboard: (t: string) => ipc()('clipboard:writeText', t),
   // migration
   migrateImport: (payload: unknown) => ipc()('migrate:import', payload),
   // AI (Ollama, localhost only, opt-in)

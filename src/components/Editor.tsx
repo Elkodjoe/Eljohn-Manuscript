@@ -17,6 +17,10 @@ type Props = {
   focusMode: boolean
 }
 
+type HistoryEntry = { text: string; sel: number }
+
+const FONT_SIZES = [10, 12, 14, 16, 18, 22]
+
 export default function Editor({ project, chapter, projectWords, glossary, onChanged, onToggleFocus, focusMode }: Props) {
   const [text, setText] = useState(chapter.content_md)
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved')
@@ -33,10 +37,31 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const [suggestion, setSuggestion] = useState<{ term: string; x: number; y: number } | null>(null)
   const [modal, setModal] = useState<{ title: string; label: string; value: string; onOk: (text: string) => void } | null>(null)
 
+  // Word-like editing state
+  const [findOpen, setFindOpen] = useState(false)
+  const [findText, setFindText] = useState('')
+  const [replaceText, setReplaceText] = useState('')
+  const [showReplace, setShowReplace] = useState(false)
+  const [caseSensitive, setCaseSensitive] = useState(false)
+  const [findIdx, setFindIdx] = useState(0)
+  const [selWords, setSelWords] = useState(0)
+  const [fontSize, setFontSize] = useState<number>(() => {
+    const v = localStorage.getItem('eljohn-font-size')
+    return v ? parseInt(v, 10) : 14
+  })
+  const [historyTick, setHistoryTick] = useState(0) // re-render undo/redo buttons
+
   const taRef = useRef<HTMLTextAreaElement>(null)
+  const mirrorRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const latestText = useRef(text)
   latestText.current = text
+
+  // custom undo/redo history
+  const pastRef = useRef<HistoryEntry[]>([])
+  const futureRef = useRef<HistoryEntry[]>([])
+  const lastPushTime = useRef(0)
+  const suppressHistory = useRef(false)
 
   // reset when switching chapters
   useEffect(() => {
@@ -46,6 +71,9 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     setDiffFor(null)
     setProofIssues(null)
     setAiSuggestions([])
+    pastRef.current = []
+    futureRef.current = []
+    setHistoryTick(t => t + 1)
     loadMetaData(chapter.id)
   }, [chapter.id])
 
@@ -76,11 +104,67 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     }
   }, [project.id, chapter.id, chapter.content_md, saveState, onChanged])
 
-  function onTextChange(v: string) {
-    setText(v)
+  function pushHistory(prev: string, sel: number, coalesce: boolean) {
+    if (suppressHistory.current) return
+    const now = Date.now()
+    if (coalesce && now - lastPushTime.current < 600 && pastRef.current.length > 0) {
+      // merge rapid typing into one history step — keep the earliest snapshot
+      return
+    }
+    pastRef.current.push({ text: prev, sel })
+    if (pastRef.current.length > 200) pastRef.current.shift()
+    lastPushTime.current = now
+    futureRef.current = []
+    setHistoryTick(t => t + 1)
+  }
+
+  // all text changes flow through here: history + autosave
+  function applyText(next: string, opts: { coalesce?: boolean } = {}) {
+    pushHistory(latestText.current, taRef.current?.selectionStart ?? 0, opts.coalesce ?? false)
+    setText(next)
     setSaveState('dirty')
     if (timerRef.current) clearTimeout(timerRef.current)
     timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
+  }
+
+  function undo() {
+    const prev = pastRef.current.pop()
+    if (!prev) return
+    futureRef.current.push({ text: latestText.current, sel: taRef.current?.selectionStart ?? 0 })
+    lastPushTime.current = 0
+    suppressHistory.current = true
+    setText(prev.text)
+    setSaveState('dirty')
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
+    setTimeout(() => {
+      const ta = taRef.current
+      if (ta) { ta.focus(); ta.setSelectionRange(prev.sel, prev.sel) }
+      suppressHistory.current = false
+    }, 0)
+    setHistoryTick(t => t + 1)
+  }
+
+  function redo() {
+    const nxt = futureRef.current.pop()
+    if (!nxt) return
+    pastRef.current.push({ text: latestText.current, sel: taRef.current?.selectionStart ?? 0 })
+    lastPushTime.current = 0
+    suppressHistory.current = true
+    setText(nxt.text)
+    setSaveState('dirty')
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
+    setTimeout(() => {
+      const ta = taRef.current
+      if (ta) { ta.focus(); ta.setSelectionRange(nxt.sel, nxt.sel) }
+      suppressHistory.current = false
+    }, 0)
+    setHistoryTick(t => t + 1)
+  }
+
+  function onTextChange(v: string) {
+    applyText(v, { coalesce: true })
 
     // glossary autocomplete
     const ta = taRef.current
@@ -108,20 +192,62 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     if (m) {
       const start = pos - m[1].length
       const next = text.slice(0, start) + suggestion.term + text.slice(pos)
-      onTextChange(next)
+      applyText(next)
       setTimeout(() => { ta.focus(); ta.setSelectionRange(start + suggestion.term.length, start + suggestion.term.length) }, 0)
     }
     setSuggestion(null)
   }
 
-  // ---- toolbar / keyboard ----
+  // ---- clipboard buttons ----
+  function doCopy() {
+    const ta = taRef.current
+    if (!ta || ta.selectionStart === ta.selectionEnd) return
+    const sel = text.slice(ta.selectionStart, ta.selectionEnd)
+    api.writeClipboard(sel)
+  }
+
+  async function doCut() {
+    const ta = taRef.current
+    if (!ta || ta.selectionStart === ta.selectionEnd) return
+    const { selectionStart: s, selectionEnd: e } = ta
+    api.writeClipboard(text.slice(s, e))
+    const next = text.slice(0, s) + text.slice(e)
+    applyText(next)
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(s, s) }, 0)
+  }
+
+  async function doPaste() {
+    const ta = taRef.current
+    if (!ta) return
+    const clip = await api.readClipboard()
+    if (!clip) return
+    const s = ta.selectionStart, e = ta.selectionEnd
+    const next = text.slice(0, s) + clip + text.slice(e)
+    applyText(next)
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + clip.length, s + clip.length) }, 0)
+  }
+
+  // paste as plain text: textarea is already plain text, so strip markdown-facing artifacts
+  async function doPastePlain() {
+    const ta = taRef.current
+    if (!ta) return
+    const clip = await api.readClipboard()
+    if (!clip) return
+    const clean = clip.replace(/\r\n/g, '\n').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\u00A0/g, ' ')
+    const s = ta.selectionStart, e = ta.selectionEnd
+    const next = text.slice(0, s) + clean + text.slice(e)
+    applyText(next)
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + clean.length, s + clean.length) }, 0)
+  }
+
+  // ---- toolbar / keyboard formatting ----
   function wrapSelection(before: string, after: string = before, placeholder = 'text') {
     const ta = taRef.current
     if (!ta) return
     const { selectionStart: s, selectionEnd: e } = ta
     const sel = text.slice(s, e) || placeholder
     const next = text.slice(0, s) + before + sel + after + text.slice(e)
-    onTextChange(next)
+    applyText(next)
     setTimeout(() => { ta.focus(); ta.setSelectionRange(s + before.length, s + before.length + sel.length) }, 0)
   }
 
@@ -131,8 +257,56 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     const s = ta.selectionStart
     const lineStart = text.lastIndexOf('\n', s - 1) + 1
     const next = text.slice(0, lineStart) + prefix + text.slice(lineStart)
-    onTextChange(next)
+    applyText(next)
     setTimeout(() => { ta.focus(); ta.setSelectionRange(s + prefix.length, s + prefix.length) }, 0)
+  }
+
+  function numberedList() {
+    const ta = taRef.current
+    if (!ta) return
+    const { selectionStart: s, selectionEnd: e } = ta
+    const lineStart = text.lastIndexOf('\n', s - 1) + 1
+    const lineEnd = e >= text.length ? text.length : (text.indexOf('\n', e) === -1 ? text.length : text.indexOf('\n', e))
+    const block = text.slice(lineStart, lineEnd)
+    const numbered = block.split('\n').map((l, i) => `${i + 1}. ${l.replace(/^(\d+\.\s+|-\s+)/, '')}`).join('\n')
+    const next = text.slice(0, lineStart) + numbered + text.slice(lineEnd)
+    applyText(next)
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(lineStart, lineStart + numbered.length) }, 0)
+  }
+
+  function alignSelection(mode: 'left' | 'center' | 'right') {
+    const ta = taRef.current
+    if (!ta) return
+    const { selectionStart: s, selectionEnd: e } = ta
+    const sel = text.slice(s, e)
+    if (!sel) return
+    const wrapped = `<div align="${mode}">\n${sel}\n</div>`
+    const next = text.slice(0, s) + wrapped + text.slice(e)
+    applyText(next)
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(s, s + wrapped.length) }, 0)
+  }
+
+  function clearFormatting() {
+    const ta = taRef.current
+    if (!ta) return
+    let { selectionStart: s, selectionEnd: e } = ta
+    let target: string
+    let whole = false
+    if (s === e) { target = text; whole = true; s = 0; e = text.length } else { target = text.slice(s, e) }
+    const stripped = target
+      .replace(/\*\*(.+?)\*\*/g, '$1')
+      .replace(/\*(.+?)\*/g, '$1')
+      .replace(/~~(.+?)~~/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/<u>(.+?)<\/u>/g, '$1')
+      .replace(/<div align="(left|center|right)">\n?([\s\S]*?)\n?<\/div>/g, '$2')
+      .replace(/^#{1,3}\s+/gm, '')
+      .replace(/^>\s?/gm, '')
+      .replace(/^-\s+/gm, '')
+      .replace(/^\d+\.\s+/gm, '')
+    const next = whole ? stripped : text.slice(0, s) + stripped + text.slice(e)
+    applyText(next)
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(s, s + stripped.length) }, 0)
   }
 
   function insertLink() {
@@ -143,16 +317,111 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     const label = sel || 'link text'
     const snippet = `[${label}](url)`
     const next = text.slice(0, s) + snippet + text.slice(e)
-    onTextChange(next)
+    applyText(next)
     setTimeout(() => { ta.focus(); const u = s + label.length + 3; ta.setSelectionRange(u, u + 3) }, 0)
+  }
+
+  // ---- find & replace ----
+  function getMatches(hay: string, needle: string): number[] {
+    if (!needle) return []
+    const out: number[] = []
+    const h = caseSensitive ? hay : hay.toLowerCase()
+    const n = caseSensitive ? needle : needle.toLowerCase()
+    let i = h.indexOf(n)
+    while (i !== -1) { out.push(i); i = h.indexOf(n, i + n.length) }
+    return out
+  }
+
+  const matches = useMemo(() => getMatches(text, findText), [text, findText, caseSensitive])
+
+  function openFind(withReplace: boolean) {
+    setFindOpen(true)
+    setShowReplace(withReplace)
+    const ta = taRef.current
+    if (ta && ta.selectionStart !== ta.selectionEnd) setFindText(text.slice(ta.selectionStart, ta.selectionEnd))
+    setTimeout(() => document.getElementById('find-input')?.focus(), 0)
+  }
+
+  function closeFind() {
+    setFindOpen(false)
+    setShowReplace(false)
+    setFindText('')
+  }
+
+  function focusMatch(idx: number) {
+    if (matches.length === 0) return
+    const wrapped = ((idx % matches.length) + matches.length) % matches.length
+    setFindIdx(wrapped)
+    const start = matches[wrapped]
+    const ta = taRef.current
+    if (ta) { ta.focus(); ta.setSelectionRange(start, start + findText.length) }
+  }
+
+  function replaceCurrent() {
+    if (matches.length === 0 || !taRef.current) return
+    const start = matches[findIdx % matches.length]
+    const end = start + findText.length
+    const next = text.slice(0, start) + replaceText + text.slice(end)
+    applyText(next)
+    setTimeout(() => {
+      focusMatch(findIdx)
+    }, 0)
+  }
+
+  async function replaceAll() {
+    if (matches.length === 0) return
+    // version safety net before a bulk change
+    flushSave()
+    await api.createVersion(project.id, chapter.id, 'Before Replace All')
+    setVersions(await api.listVersions(project.id, chapter.id))
+    const next = caseSensitive
+      ? text.split(findText).join(replaceText)
+      : replaceAllCaseInsensitive(text, findText, replaceText)
+    applyText(next)
+    setFindIdx(0)
+  }
+
+  function replaceAllCaseInsensitive(hay: string, needle: string, rep: string): string {
+    if (!needle) return hay
+    let out = ''
+    let i = 0
+    const h = hay.toLowerCase()
+    const n = needle.toLowerCase()
+    while (i < hay.length) {
+      const f = h.indexOf(n, i)
+      if (f === -1) { out += hay.slice(i); break }
+      out += hay.slice(i, f) + rep
+      i = f + n.length
+    }
+    return out
+  }
+
+  // ---- selection word count ----
+  function onSelect() {
+    const ta = taRef.current
+    if (!ta) return
+    const sel = text.slice(ta.selectionStart, ta.selectionEnd)
+    setSelWords(countWords(sel))
   }
 
   function onKeyDown(e: React.KeyboardEvent) {
     const mod = e.ctrlKey || e.metaKey
     if (!mod) return
-    if (e.key === 's') { e.preventDefault(); doSaveVersion() }
-    else if (e.key === 'b') { e.preventDefault(); wrapSelection('**') }
-    else if (e.key === 'k') { e.preventDefault(); insertLink() }
+    const k = e.key.toLowerCase()
+    if (k === 's') { e.preventDefault(); doSaveVersion() }
+    else if (k === 'b') { e.preventDefault(); wrapSelection('**') }
+    else if (k === 'i') { e.preventDefault(); wrapSelection('*') }
+    else if (k === 'u') { e.preventDefault(); wrapSelection('<u>', '</u>') }
+    else if (k === 'k') { e.preventDefault(); insertLink() }
+    else if (k === 'f') { e.preventDefault(); openFind(false) }
+    else if (k === 'h') { e.preventDefault(); openFind(true) }
+    else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo() }
+    else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo() }
+  }
+
+  function changeFontSize(v: number) {
+    setFontSize(v)
+    localStorage.setItem('eljohn-font-size', String(v))
   }
 
   // ---- versions ----
@@ -255,6 +524,29 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const pct = Math.min(100, Math.round((words / goal) * 100))
   const previewHtml = useMemo(() => mdToHtml(text, glossary.map(g => g.term)), [text, glossary])
   const statusLabel = saveState === 'saving' ? 'Saving...' : saveState === 'dirty' ? 'Unsaved changes' : savedAt ? 'Saved • ' + savedAt : 'Saved'
+  const canUndo = historyTick >= 0 && pastRef.current.length > 0
+  const canRedo = futureRef.current.length > 0
+
+  // find-highlight mirror segments
+  const mirrorSegments = useMemo(() => {
+    if (!findOpen || !findText || matches.length === 0) return null
+    const segs: { text: string; mark: boolean }[] = []
+    let cur = 0
+    for (const m of matches) {
+      if (m > cur) segs.push({ text: text.slice(cur, m), mark: false })
+      segs.push({ text: text.slice(m, m + findText.length), mark: true })
+      cur = m + findText.length
+    }
+    if (cur < text.length) segs.push({ text: text.slice(cur), mark: false })
+    return segs
+  }, [findOpen, findText, matches, text])
+
+  function syncMirrorScroll() {
+    if (mirrorRef.current && taRef.current) {
+      mirrorRef.current.scrollTop = taRef.current.scrollTop
+      mirrorRef.current.scrollLeft = taRef.current.scrollLeft
+    }
+  }
 
   return (
     <div className="editor-wrap">
@@ -273,21 +565,45 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
           {CHAPTER_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
         </select>
         <span className={'save-state ' + saveState}>{statusLabel}</span>
-        <span className="muted">{words.toLocaleString()} words • project {projectWords.toLocaleString()}</span>
+        <span className="muted">
+          {words.toLocaleString()} words{selWords > 0 ? ` • ${selWords.toLocaleString()} selected` : ''} • project {projectWords.toLocaleString()}
+        </span>
         <div className="progress tiny"><div className="progress-fill" style={{ width: pct + '%' }} /></div>
+        <select value={fontSize} onChange={e => changeFontSize(parseInt(e.target.value, 10))} title="Editor font size">
+          {FONT_SIZES.map(s => <option key={s} value={s}>{s}px</option>)}
+        </select>
         <button className="mini" onClick={() => setShowPreview(!showPreview)}>{showPreview ? 'Edit' : 'Preview'}</button>
         <button className="mini" onClick={onToggleFocus} title="Focus mode">{focusMode ? 'Show sidebar' : 'Focus'}</button>
       </div>
 
       <div className="toolbar">
+        <button className="mini" onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)">↩ Undo</button>
+        <button className="mini" onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Y)">↪ Redo</button>
+        <span className="sep" />
+        <button className="mini" onClick={doCut} title="Cut (Ctrl+X)">Cut</button>
+        <button className="mini" onClick={doCopy} title="Copy (Ctrl+C)">Copy</button>
+        <button className="mini" onClick={doPaste} title="Paste (Ctrl+V)">Paste</button>
+        <button className="mini" onClick={doPastePlain} title="Paste as plain text (Ctrl+Shift+V)">Paste Text</button>
+        <span className="sep" />
         <button className="mini" onClick={() => wrapSelection('**')} title="Bold (Ctrl+B)"><b>B</b></button>
-        <button className="mini" onClick={() => wrapSelection('*')} title="Italic"><i>I</i></button>
+        <button className="mini" onClick={() => wrapSelection('*')} title="Italic (Ctrl+I)"><i>I</i></button>
+        <button className="mini" onClick={() => wrapSelection('<u>', '</u>')} title="Underline (Ctrl+U)"><u>U</u></button>
+        <button className="mini" onClick={() => wrapSelection('~~')} title="Strikethrough"><s>S</s></button>
         <button className="mini" onClick={() => linePrefix('# ')}>H1</button>
         <button className="mini" onClick={() => linePrefix('## ')}>H2</button>
         <button className="mini" onClick={() => linePrefix('### ')}>H3</button>
         <button className="mini" onClick={() => linePrefix('> ')}>Quote</button>
         <button className="mini" onClick={() => linePrefix('- ')}>List</button>
+        <button className="mini" onClick={numberedList} title="Numbered list">1.</button>
         <button className="mini" onClick={insertLink} title="Link (Ctrl+K)">Link</button>
+        <span className="sep" />
+        <button className="mini" onClick={() => alignSelection('left')} title="Align left">⇤</button>
+        <button className="mini" onClick={() => alignSelection('center')} title="Align center">↔</button>
+        <button className="mini" onClick={() => alignSelection('right')} title="Align right">⇥</button>
+        <button className="mini" onClick={clearFormatting} title="Clear formatting">Clear</button>
+        <span className="sep" />
+        <button className="mini" onClick={() => openFind(false)} title="Find (Ctrl+F)">Find</button>
+        <button className="mini" onClick={() => openFind(true)} title="Find & Replace (Ctrl+H)">Replace</button>
         <span className="sep" />
         <button className="mini" onClick={doSaveVersion} title="Ctrl+S">Save Version</button>
         <button className="mini" onClick={() => setShowVersions(!showVersions)}>Versions ({versions.length})</button>
@@ -296,6 +612,37 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
         <button className="mini" onClick={runProofCheck}>Proof Check</button>
         <button className="mini" onClick={askAi} title="Local AI only — off by default">AI Ideas</button>
       </div>
+
+      {findOpen && (
+        <div className="find-bar">
+          <input
+            id="find-input"
+            type="text"
+            value={findText}
+            onChange={e => { setFindText(e.target.value); setFindIdx(0) }}
+            onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); focusMatch(findIdx + (e.shiftKey ? -1 : 1)) } if (e.key === 'Escape') closeFind() }}
+            placeholder="Find..."
+          />
+          <span className="muted">{findText ? `${matches.length ? (findIdx % matches.length) + 1 : 0} of ${matches.length}` : ''}</span>
+          <button className="mini" onClick={() => focusMatch(findIdx - 1)} disabled={matches.length === 0}>↑</button>
+          <button className="mini" onClick={() => focusMatch(findIdx + 1)} disabled={matches.length === 0}>↓</button>
+          <label className="muted"><input type="checkbox" checked={caseSensitive} onChange={e => { setCaseSensitive(e.target.checked); setFindIdx(0) }} /> Aa</label>
+          {showReplace && (
+            <>
+              <input
+                type="text"
+                value={replaceText}
+                onChange={e => setReplaceText(e.target.value)}
+                placeholder="Replace with..."
+                onKeyDown={e => { if (e.key === 'Escape') closeFind() }}
+              />
+              <button className="mini" onClick={replaceCurrent} disabled={matches.length === 0}>Replace</button>
+              <button className="mini" onClick={replaceAll} disabled={matches.length === 0}>Replace All</button>
+            </>
+          )}
+          <button className="mini" onClick={closeFind}>✕</button>
+        </div>
+      )}
 
       {suggestion && (
         <div className="autocomplete" style={{ left: suggestion.x, top: suggestion.y }}>
@@ -395,16 +742,27 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
       {showPreview ? (
         <div className="preview" dangerouslySetInnerHTML={{ __html: previewHtml }} />
       ) : (
-        <textarea
-          ref={taRef}
-          className="editor"
-          value={text}
-          onChange={e => onTextChange(e.target.value)}
-          onKeyDown={onKeyDown}
-          onBlur={flushSave}
-          placeholder="Write here... Markdown supported. Autosaves every 3 seconds."
-          spellCheck={true}
-        />
+        <div className="editor-stack" style={{ fontSize: fontSize + 'px' }}>
+          {mirrorSegments && (
+            <div ref={mirrorRef} className="editor-mirror" aria-hidden="true" style={{ fontSize: fontSize + 'px' }}>
+              {mirrorSegments.map((seg, i) => seg.mark ? <mark key={i}>{seg.text}</mark> : <span key={i}>{seg.text}</span>)}
+              {'\n'}
+            </div>
+          )}
+          <textarea
+            ref={taRef}
+            className={'editor' + (mirrorSegments ? ' transparent-for-find' : '')}
+            value={text}
+            onChange={e => onTextChange(e.target.value)}
+            onKeyDown={onKeyDown}
+            onSelect={onSelect}
+            onScroll={syncMirrorScroll}
+            onBlur={flushSave}
+            placeholder="Write here... Markdown supported. Autosaves every 3 seconds."
+            spellCheck={true}
+            style={{ fontSize: fontSize + 'px' }}
+          />
+        </div>
       )}
     </div>
   )

@@ -75,7 +75,7 @@ function contentToParagraphs(md: string): Paragraph[] {
 }
 
 function stripInlineMd(s: string): string {
-  return s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1').replace(/`(.+?)`/g, '$1').replace(/\[(.+?)\]\(.+?\)/g, '$1')
+  return s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1').replace(/~~(.+?)~~/g, '$1').replace(/`(.+?)`/g, '$1').replace(/<u>(.+?)<\/u>/g, '$1').replace(/<div align="(left|center|right)">\n?([\s\S]*?)\n?<\/div>/g, '$2').replace(/\[(.+?)\]\(.+?\)/g, '$1')
 }
 
 function titlePage(project: any): Paragraph[] {

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, MenuItem } from 'electron'
 import path from 'path'
 import fs from 'fs'
 import {
@@ -20,6 +20,7 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true, nodeIntegration: false,
+      spellcheck: true,
     },
   })
   if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL)
@@ -32,6 +33,24 @@ function createWindow() {
   })
   win.webContents.on('did-fail-load', (_e, code, desc, url) => {
     console.error('[did-fail-load]', code, desc, url)
+  })
+  // Word-like right-click menu with spellcheck suggestions
+  win.webContents.on('context-menu', (_e, params) => {
+    const menu = new Menu()
+    if (params.misspelledWord) {
+      for (const s of params.dictionarySuggestions.slice(0, 5)) {
+        menu.append(new MenuItem({
+          label: s,
+          click: () => win!.webContents.replaceMisspelling(s),
+        }))
+      }
+      menu.append(new MenuItem({ type: 'separator' }))
+    }
+    const can = (role: any) => menu.append(new MenuItem({ role, enabled: role === 'undo' ? params.editFlags.canUndo : role === 'redo' ? params.editFlags.canRedo : role === 'cut' ? params.editFlags.canCut : role === 'copy' ? params.editFlags.canCopy : role === 'paste' ? params.editFlags.canPaste : true } as any))
+    can('undo'); can('redo')
+    menu.append(new MenuItem({ type: 'separator' }))
+    can('cut'); can('copy'); can('paste'); can('selectAll')
+    menu.popup()
   })
 }
 
@@ -459,6 +478,11 @@ ipcMain.handle('exports:list', (_e, pid: string) => {
 
 ipcMain.handle('shell:showInFolder', (_e, p: string) => { shell.showItemInFolder(p); return true })
 ipcMain.handle('shell:openPath', (_e, p: string) => shell.openPath(p))
+
+// ---------- clipboard ----------
+
+ipcMain.handle('clipboard:readText', () => clipboard.readText())
+ipcMain.handle('clipboard:writeText', (_e, t: string) => { clipboard.writeText(t || ''); return true })
 
 // ---------- migration from Phase 0 localStorage ----------
 
