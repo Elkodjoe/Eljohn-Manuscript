@@ -63,9 +63,20 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const lastPushTime = useRef(0)
   const suppressHistory = useRef(false)
 
+  // tracks the chapter the pending edits belong to, so a chapter switch
+  // never writes the old chapter's text into the new chapter's row
+  const prevChapterRef = useRef<{ id: string; content: string }>({ id: chapter.id, content: chapter.content_md })
+
   // reset when switching chapters
   useEffect(() => {
-    flushSave()
+    const prev = prevChapterRef.current
+    if (prev.id !== chapter.id) {
+      if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+      if (latestText.current !== prev.content && saveState !== 'saving') {
+        api.updateChapter(project.id, prev.id, { content_md: latestText.current }).then(() => onChanged())
+      }
+    }
+    prevChapterRef.current = { id: chapter.id, content: chapter.content_md }
     setText(chapter.content_md)
     setSaveState('saved')
     setDiffFor(null)

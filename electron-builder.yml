@@ -1,5 +1,9 @@
 appId: com.eljohn.manuscript
 productName: Eljohn Manuscript
+publish:
+  provider: github
+  owner: Elkodjoe
+  repo: Eljohn-Manuscript
 files:
   - dist/**/*
   - dist-electron/**/*

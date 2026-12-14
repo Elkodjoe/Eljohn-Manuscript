@@ -3,6 +3,30 @@
 > Professional-grade book writing, research, editing, publishing and preservation platform.
 > **Local-only. Offline-first. Author owns everything. No cloud sync. No external AI calls.**
 
+## Screenshots
+
+| Dashboard | Editor |
+|---|---|
+| ![Dashboard](docs/images/dashboard.png) | ![Editor](docs/images/editor.png) |
+
+| Writing Tracker | |
+|---|---|
+| ![Tracker](docs/images/tracker.png) | |
+
+## What It Does
+
+- **Projects & Chapters** — create, rename, reorder, delete; per-project SQLite database
+- **Word-style editor** — undo/redo history, cut/copy/paste, find & replace with match count, formatting toolbar, font size, spellcheck, live word count
+- **Writing Tracker** — words today, streak, daily goal, 7-day chart, project progress
+- **Research & Glossary** — notes with tags, term highlighting, saved searches
+- **Comments & Tracked Changes** — suggest edits, accept/reject, proof corrections
+- **Publishing** — whole-book DOCX, per-chapter DOCX, Markdown, PDF export
+- **Preservation** — ZIP backup/restore, auto-backup on close (last 20), named snapshots
+- **Auto-update** — checks GitHub Releases; prompts to restart when an update is downloaded
+- **Local AI (optional)** — Ollama on localhost only, OFF by default
+
+---
+
 Build this as fast as possible. Do not over-engineer. Do not ask clarifying questions. Follow this README exactly. Ship a working app first, then polish.
 
 ---

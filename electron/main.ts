@@ -14,6 +14,48 @@ import {
 let win: BrowserWindow | null = null
 let lastOpenProjectId: string | null = null
 
+// Dev utility: `electron . --capture-screenshots` captures UI shots into docs/images then quits.
+async function captureScreenshots(win: BrowserWindow) {
+  const outDir = path.join(__dirname, '..', 'docs', 'images')
+  fs.mkdirSync(outDir, { recursive: true })
+  win.webContents.setBackgroundThrottling(false)
+  const snap = async (name: string) => {
+    win!.show()
+    win!.focus()
+    if (!win!.webContents.isPainting()) {
+      await new Promise<void>(res => {
+        win!.webContents.once('paint', () => res())
+        win!.webContents.invalidate()
+        setTimeout(res, 2000)
+      })
+    }
+    const img = await win!.webContents.capturePage()
+    fs.writeFileSync(path.join(outDir, name), img.toPNG())
+  }
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+  const click = (js: string) => win.webContents.executeJavaScript(js).catch(() => {})
+  const waitFor = (js: string, timeoutMs = 10000) => win.webContents.executeJavaScript(
+    `new Promise(res => { const t0 = Date.now(); const iv = setInterval(() => { try { if (${js}) { clearInterval(iv); res(true) } } catch {} if (Date.now() - t0 > ${timeoutMs}) { clearInterval(iv); res(false) } }, 100) })`
+  ).catch(() => false)
+  try {
+    await sleep(3000)
+    await click(`document.querySelector('.sidebar .item .item-main')?.click()`)
+    await waitFor(`!!document.querySelector('.chapterlist')`)
+    await snap('dashboard.png')
+    await win.webContents.executeJavaScript(`!!document.querySelector('.chapterlist .item .item-main') && (document.querySelector('.chapterlist .item .item-main').click(), true)`)
+    await waitFor(`!!document.querySelector('textarea.editor')`)
+    await sleep(500)
+    await snap('editor.png')
+    await click(`[...document.querySelectorAll('.tabs .tab')].find(b => b.textContent === 'Tracker')?.click()`)
+    await waitFor(`document.querySelector('.tabs .tab.active')?.textContent === 'Tracker'`)
+    await sleep(500)
+    await snap('tracker.png')
+  } catch (err) {
+    console.log('[capture] failed:', (err as Error).message)
+  }
+  app.quit()
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1360, height: 860,
@@ -35,6 +77,7 @@ function createWindow() {
   win.webContents.on('did-fail-load', (_e, code, desc, url) => {
     console.error('[did-fail-load]', code, desc, url)
   })
+  if (process.argv.includes('--capture-screenshots')) captureScreenshots(win)
   // Word-like right-click menu with spellcheck suggestions
   win.webContents.on('context-menu', (_e, params) => {
     const menu = new Menu()
@@ -63,7 +106,34 @@ app.whenReady().then(async () => {
   ensureDirs()
   createWindow()
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
+  setupAutoUpdate()
 })
+
+// Auto-update via GitHub Releases (electron-updater). Silent check, download in
+// background, user is asked before restart. Dev mode is skipped.
+function setupAutoUpdate() {
+  if (!app.isPackaged) return
+  const { autoUpdater } = require('electron-updater') as typeof import('electron-updater')
+  autoUpdater.autoDownload = true
+  autoUpdater.on('update-downloaded', (info) => {
+    if (!win) return
+    dialog.showMessageBox(win, {
+      type: 'info',
+      title: 'Update ready',
+      message: `Eljohn Manuscript ${info.version} is ready to install.`,
+      detail: 'It will be applied the next time you restart the app. Restart now?',
+      buttons: ['Restart now', 'Later'],
+      defaultId: 0,
+      cancelId: 1,
+    }).then(({ response }) => {
+      if (response === 0) { autoUpdater.quitAndInstall(); app.quit() }
+    })
+  })
+  autoUpdater.on('error', (err) => {
+    console.log('[updater] check failed (offline or no release):', err.message)
+  })
+  setTimeout(() => { autoUpdater.checkForUpdates().catch(() => {}) }, 5000)
+}
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 
 // Auto-backup on close: keep last 20
