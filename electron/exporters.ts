@@ -1,9 +1,15 @@
-import { Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType, TableOfContents, PageBreak } from 'docx'
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib'
+import {
+  Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType, TableOfContents, PageBreak,
+  Table, TableRow, TableCell, WidthType, ExternalHyperlink, FootnoteReferenceRun,
+  Header, Footer, PageNumber, PageOrientation, BorderStyle, ShadingType, NumberFormat, LevelFormat,
+  convertInchesToTwip,
+} from 'docx'
+import { parse, HTMLElement as PElement } from 'node-html-parser'
 import AdmZip from 'adm-zip'
 import fs from 'fs'
 import path from 'path'
 import { openProjectDb, projectDir, getProject, BACKUPS_DIR, ensureDirs, nowIso, slugify } from './db'
+import { PAGE_SIZES } from './pageSetup'
 
 // ---------- shared ----------
 
@@ -12,109 +18,440 @@ function getBook(pid: string) {
   return { project, chapters }
 }
 
-// ---------- Markdown helpers ----------
+/** Stored content is rich HTML unless it is legacy markdown/plain text. */
+export function isStoredHtml(s: string): boolean {
+  const t = (s || '').trim()
+  return /^<(p|div|h[1-6]|ul|ol|blockquote|pre|table|span|em|strong)\b/i.test(t)
+}
+
+// ---------- Markdown export (HTML -> Markdown via node-html-parser) ----------
+
+function textOf(node: PElement): string { return node.text || '' }
+
+function inlineToMd(el: PElement): string {
+  let out = ''
+  for (const child of el.childNodes) {
+    if (child.nodeType === 3) { out += child.text || ''; continue }
+    if (child.nodeType !== 1) continue
+    const c = child as PElement
+    const tag = c.rawTagName.toLowerCase()
+    const inner = inlineToMd(c)
+    switch (tag) {
+      case 'b': case 'strong': out += '**' + inner + '**'; break
+      case 'i': case 'em': out += '*' + inner + '*'; break
+      case 'u': out += '<u>' + inner + '</u>'; break
+      case 's': case 'strike': case 'del': out += '~~' + inner + '~~'; break
+      case 'sub': out += '<sub>' + inner + '</sub>'; break
+      case 'sup': out += '<sup>' + inner + '</sup>'; break
+      case 'a': out += '[' + inner + '](' + (c.getAttribute('href') || '') + ')'; break
+      case 'code': out += '`' + inner + '`'; break
+      case 'br': out += '\n'; break
+      case 'span': {
+        const color = (c.getAttribute('style') || '').match(/color\s*:\s*([^;]+)/i)
+        out += color && inner.trim() ? `<span style="color:${color[1].trim()}">${inner}</span>` : inner
+        break
+      }
+      default: out += inner
+    }
+  }
+  return out
+}
+
+export function htmlToMarkdownMain(html: string): string {
+  const root = parse(html || '', { blockTextElements: { script: false, style: false, pre: true } })
+  const out: string[] = []
+  const walk = (el: PElement, indent = '') => {
+    for (const child of el.childNodes) {
+      if (child.nodeType !== 1) { if (child.text?.trim()) out.push(child.text.trim()); continue }
+      const c = child as PElement
+      const tag = (c.rawTagName || '').toLowerCase()
+      switch (tag) {
+        case 'h1': out.push('# ' + inlineToMd(c).trim()); break
+        case 'h2': out.push('## ' + inlineToMd(c).trim()); break
+        case 'h3': out.push('### ' + inlineToMd(c).trim()); break
+        case 'blockquote': out.push('> ' + inlineToMd(c).trim()); break
+        case 'pre': out.push('    ' + textOf(c).trim()); break
+        case 'hr': out.push('---'); break
+        case 'ul': case 'ol': {
+          let i = 1
+          for (const li of c.querySelectorAll(':scope > li')) {
+            const nested = li.querySelectorAll(':scope > ul, :scope > ol')
+            const cloneText = inlineToMd(li).trim().replace(/\n+/g, ' ')
+            out.push(indent + (tag === 'ol' ? `${i}. ` : '- ') + cloneText)
+            for (const n of nested) walk(n.parentNode as any, indent + '  ')
+            i++
+          }
+          break
+        }
+        case 'table': {
+          const rows = c.querySelectorAll('tr')
+          rows.forEach((tr, ri) => {
+            const cells = tr.querySelectorAll('td,th').map(td => inlineToMd(td).trim().replace(/\|/g, '\\|'))
+            out.push('| ' + cells.join(' | ') + ' |')
+            if (ri === 0) out.push('|' + cells.map(() => '---').join('|') + '|')
+          })
+          break
+        }
+        case 'div': {
+          const cls = c.getAttribute('class') || ''
+          if (cls.includes('pagebreak')) { out.push('[page break]'); break }
+          if (cls.includes('toc')) break
+          out.push(inlineToMd(c).trim())
+          break
+        }
+        case 'p': out.push(inlineToMd(c).trim()); break
+        default: out.push(inlineToMd(c).trim())
+      }
+    }
+  }
+  walk(root)
+  return out.filter(l => l !== '').join('\n\n').replace(/\n{3,}/g, '\n\n').trim() + '\n'
+}
 
 export function bookToMarkdown(project: any, chapters: any[]): string {
   const parts: string[] = [`# ${project.title}`, '']
   if (project.subtitle) parts.push(`*${project.subtitle}*`, '')
   if (project.author) parts.push(`by ${project.author}`, '')
   for (const c of chapters) {
-    parts.push('', `# ${c.title}`, '', c.content_md || '', '')
+    const body = isStoredHtml(c.content_md) ? htmlToMarkdownMain(c.content_md) : (c.content_md || '')
+    parts.push('', `# ${c.title}`, '', body, '')
   }
   return parts.join('\n')
 }
 
-// ---------- DOCX ----------
+// ---------- style parsing ----------
 
-const LINE_14 = 336 // 1.4 * 240 twips
+type Styles = Record<string, string>
 
-function bodyParagraph(text: string): Paragraph {
-  return new Paragraph({
-    spacing: { line: LINE_14 },
-    children: [new TextRun({ text, font: 'Georgia', size: 24 })], // 12pt
-  })
-}
-
-function contentToParagraphs(md: string): Paragraph[] {
-  const out: Paragraph[] = []
-  const lines = (md || '').split(/\r?\n/)
-  let para: string[] = []
-  const flush = () => {
-    if (para.length) { out.push(bodyParagraph(para.join(' '))); para = [] }
+function parseStyle(el: PElement): Styles {
+  const out: Styles = {}
+  for (const part of (el.getAttribute('style') || '').split(';')) {
+    const idx = part.indexOf(':')
+    if (idx === -1) continue
+    out[part.slice(0, idx).trim().toLowerCase()] = part.slice(idx + 1).trim()
   }
-  for (const raw of lines) {
-    const line = raw.trimEnd()
-    if (!line.trim()) { flush(); continue }
-    const h = line.match(/^(#{1,3})\s+(.*)$/)
-    if (h) {
-      flush()
-      const level = h[1].length === 1 ? HeadingLevel.HEADING_1 : h[1].length === 2 ? HeadingLevel.HEADING_2 : HeadingLevel.HEADING_3
-      out.push(new Paragraph({ heading: level, spacing: { line: LINE_14 }, children: [new TextRun({ text: h[2], font: 'Georgia' })] }))
-      continue
-    }
-    if (/^>\s?/.test(line)) {
-      flush()
-      out.push(new Paragraph({
-        spacing: { line: LINE_14 }, indent: { left: 480 },
-        children: [new TextRun({ text: line.replace(/^>\s?/, ''), font: 'Georgia', size: 24, italics: true })],
-      }))
-      continue
-    }
-    if (/^[-*]\s+/.test(line)) {
-      flush()
-      out.push(new Paragraph({
-        spacing: { line: LINE_14 }, bullet: { level: 0 },
-        children: [new TextRun({ text: line.replace(/^[-*]\s+/, ''), font: 'Georgia', size: 24 })],
-      }))
-      continue
-    }
-    para.push(stripInlineMd(line))
-  }
-  flush()
   return out
 }
 
-function stripInlineMd(s: string): string {
-  return s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1').replace(/~~(.+?)~~/g, '$1').replace(/`(.+?)`/g, '$1').replace(/<u>(.+?)<\/u>/g, '$1').replace(/<div align="(left|center|right)">\n?([\s\S]*?)\n?<\/div>/g, '$2').replace(/\[(.+?)\]\(.+?\)/g, '$1')
+type RunFmt = {
+  bold?: boolean; italics?: boolean; underline?: boolean; strike?: boolean
+  subScript?: boolean; superScript?: boolean
+  color?: string; shading?: string; font?: string; size?: number // half-points
+}
+
+/** Convert internal run format to docx IRunOptions (underline/shading typing). */
+function runOpts(fmt: RunFmt): any {
+  const out: any = { ...fmt }
+  if (out.underline) out.underline = {}
+  if (out.shading) { out.shading = { type: ShadingType.CLEAR, fill: out.shading } }
+  return out
+}
+
+function styleToFmt(st: Styles, base: RunFmt): RunFmt {
+  const fmt: RunFmt = { ...base }
+  if (st['font-weight'] === 'bold' || st['font-weight'] === '700') fmt.bold = true
+  if (st['font-style'] === 'italic') fmt.italics = true
+  const deco = (st['text-decoration'] || st['text-decoration-line'] || '')
+  if (deco.includes('underline')) fmt.underline = true
+  if (deco.includes('line-through')) fmt.strike = true
+  if (st['vertical-align'] === 'super') fmt.superScript = true
+  if (st['vertical-align'] === 'sub') fmt.subScript = true
+  if (st['color'] && /^#?[0-9a-f]{3,8}$/i.test(st['color'])) fmt.color = st['color'].replace('#', '').toUpperCase()
+  if (st['background-color'] && /^#?[0-9a-f]{3,8}$/i.test(st['background-color'])) fmt.shading = st['background-color'].replace('#', '').toUpperCase()
+  if (st['font-family']) fmt.font = st['font-family'].split(',')[0].replace(/["']/g, '').trim()
+  if (st['font-size']) {
+    const m = st['font-size'].match(/^([\d.]+)\s*(px|pt)?$/)
+    if (m) fmt.size = m[2] === 'pt' ? Math.round(parseFloat(m[1]) * 2) : Math.round(parseFloat(m[1]) * 1.5)
+  }
+  return fmt
+}
+
+const TAG_FMT: Record<string, RunFmt> = {
+  b: { bold: true }, strong: { bold: true }, i: { italics: true }, em: { italics: true },
+  u: { underline: true }, s: { strike: true }, strike: { strike: true }, del: { strike: true },
+  sub: { subScript: true }, sup: { superScript: true },
+}
+
+// ---------- HTML -> DOCX ----------
+
+type DocxBuild = { children: any[]; footnotes: Record<number, { children: Paragraph[] }> }
+
+function spacingFrom(st: Styles, defaults: { line?: number }) {
+  const spacing: any = {}
+  if (st['line-height']) {
+    const n = parseFloat(st['line-height'])
+    if (!isNaN(n) && n >= 0.5 && n <= 4) spacing.line = Math.round(240 * n)
+  } else if (defaults.line) spacing.line = defaults.line
+  if (st['margin-top']) { const pt = parseFloat(st['margin-top']); if (!isNaN(pt)) spacing.before = Math.round(pt * 20) }
+  if (st['margin-bottom']) { const pt = parseFloat(st['margin-bottom']); if (!isNaN(pt)) spacing.after = Math.round(pt * 20) }
+  return Object.keys(spacing).length ? spacing : undefined
+}
+
+function alignmentFrom(st: Styles): any | undefined {
+  const a = (st['text-align'] || '').toLowerCase()
+  if (a === 'center') return AlignmentType.CENTER
+  if (a === 'right') return AlignmentType.RIGHT
+  if (a === 'justify') return AlignmentType.JUSTIFIED
+  return undefined
+}
+
+class DocxBuilder {
+  footnotes: Record<number, { children: Paragraph[] }> = {}
+  fnSeq = 0
+
+  inlineRuns(el: PElement, fmt: RunFmt): any[] {
+    const runs: any[] = []
+    for (const child of el.childNodes) {
+      if (child.nodeType === 3) {
+        const text = (child.text || '').replace(/\s+/g, ' ')
+        if (text) runs.push(new TextRun({ text, ...runOpts(fmt) }))
+        continue
+      }
+      if (child.nodeType !== 1) continue
+      const c = child as PElement
+      const tag = (c.rawTagName || '').toLowerCase()
+      if (tag === 'br') { runs.push(new TextRun({ text: '', break: 1, ...runOpts(fmt) })); continue }
+      const cf = styleToFmt(parseStyle(c), { ...fmt, ...(TAG_FMT[tag] || {}) })
+      if (tag === 'sup' && (c.getAttribute('class') || '').includes('fn')) {
+        this.fnSeq += 1
+        const n = this.fnSeq
+        this.footnotes[n] = { children: [new Paragraph({ children: [new TextRun({ text: c.getAttribute('data-fn') || c.text || '' })] })] }
+        runs.push(new FootnoteReferenceRun(n))
+        continue
+      }
+      if (tag === 'a') {
+        const href = c.getAttribute('href') || ''
+        if (/^https?:/i.test(href)) {
+          runs.push(new ExternalHyperlink({ link: href, children: this.inlineRuns(c, { ...cf, style: 'Hyperlink' } as any) }))
+          continue
+        }
+      }
+      runs.push(...this.inlineRuns(c, cf))
+    }
+    return runs
+  }
+
+  blockParagraph(el: PElement, base: RunFmt): Paragraph {
+    const st = parseStyle(el)
+    const cls = el.getAttribute('class') || ''
+    const indent: any = {}
+    if (st['margin-left']) { const px = parseFloat(st['margin-left']); if (!isNaN(px) && px) indent.left = Math.round(px * 15) }
+    if (st['text-indent']) { const px = parseFloat(st['text-indent']); if (!isNaN(px) && px) indent.firstLine = Math.round(px * 15) }
+    let size = base.size, bold = base.bold, italics = base.italics, color = base.color
+    let alignment = alignmentFrom(st)
+    if (cls.includes('st-title')) { size = 44; bold = true; alignment = AlignmentType.CENTER }
+    if (cls.includes('st-caption')) { size = 20; italics = true; color = '666666'; alignment = AlignmentType.CENTER }
+    const tag = (el.rawTagName || '').toLowerCase()
+    const heading = tag === 'h1' ? HeadingLevel.HEADING_1 : tag === 'h2' ? HeadingLevel.HEADING_2 : tag === 'h3' ? HeadingLevel.HEADING_3 : undefined
+    return new Paragraph({
+      heading,
+      alignment,
+      spacing: spacingFrom(st, { line: 336 }),
+      indent: Object.keys(indent).length ? indent : undefined,
+      keepNext: !!heading || cls.includes('st-title') || undefined,
+      children: this.inlineRuns(el, { ...base, size, bold, italics, color }),
+    })
+  }
+
+  listItems(list: PElement, ordered: boolean, level: number, base: RunFmt): any[] {
+    const out: any[] = []
+    let i = 1
+    for (const li of list.querySelectorAll(':scope > li')) {
+      const para = new Paragraph({
+        spacing: { line: 336 },
+        ...(ordered ? { numbering: { reference: 'eljohn-num', level } } : { bullet: { level } }),
+        children: this.inlineRuns(li, base),
+      })
+      out.push(para)
+      for (const nested of li.querySelectorAll(':scope > ul, :scope > ol')) {
+        out.push(...this.listItems(nested as PElement, (nested as PElement).rawTagName.toLowerCase() === 'ol', Math.min(level + 1, 2), base))
+      }
+      i++
+    }
+    return out
+  }
+
+  table(el: PElement, base: RunFmt): Table {
+    const rows = el.querySelectorAll('tr').map(tr => {
+      const cells = tr.querySelectorAll('td,th').map(cell => {
+        const colspan = parseInt(cell.getAttribute('colspan') || '1', 10) || 1
+        const paras: Paragraph[] = [new Paragraph({
+          spacing: { line: 336 },
+          children: this.inlineRuns(cell as PElement, base),
+        })]
+        return new TableCell({
+          columnSpan: colspan > 1 ? colspan : undefined,
+          margins: { top: 60, bottom: 60, left: 100, right: 100 },
+          children: paras,
+        })
+      })
+      return new TableRow({ children: cells })
+    })
+    const border = { style: BorderStyle.SINGLE, size: 4, color: '999999' }
+    return new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      borders: { top: border, bottom: border, left: border, right: border, insideHorizontal: border, insideVertical: border },
+      rows,
+    })
+  }
+
+  convert(html: string): DocxBuild {
+    const root = parse(html || '<p></p>', { blockTextElements: { script: false, style: false, pre: true } })
+    const children: any[] = []
+    const base: RunFmt = {}
+    for (const child of root.childNodes) {
+      if (child.nodeType !== 1) continue
+      const el = child as PElement
+      const tag = (el.rawTagName || '').toLowerCase()
+      const cls = el.getAttribute('class') || ''
+      if (cls.includes('toc')) continue
+      switch (tag) {
+        case 'h1': case 'h2': case 'h3': case 'p': case 'div':
+          children.push(this.blockParagraph(el, base)); break
+        case 'blockquote':
+          children.push(new Paragraph({
+            spacing: { line: 336 }, indent: { left: 720 },
+            children: this.inlineRuns(el, { ...base, italics: true }),
+          })); break
+        case 'pre':
+          children.push(new Paragraph({
+            spacing: { line: 276 },
+            shading: { type: ShadingType.CLEAR, fill: 'F2F2F2' },
+            children: this.inlineRuns(el, { ...base, font: 'Courier New', size: 20 }),
+          })); break
+        case 'ul': children.push(...this.listItems(el, false, 0, base)); break
+        case 'ol': children.push(...this.listItems(el, true, 0, base)); break
+        case 'table': children.push(this.table(el, base)); children.push(new Paragraph('')); break
+        case 'hr':
+          children.push(new Paragraph({ border: { bottom: { style: BorderStyle.SINGLE, size: 6, color: '888888' } }, children: [] })); break
+        default:
+          children.push(this.blockParagraph(el, base))
+      }
+    }
+    if (!children.length) children.push(new Paragraph(''))
+    return { children, footnotes: this.footnotes }
+  }
+}
+
+function stripTagsForCount(s: string): number {
+  const t = (s || '').replace(/<[^>]+>/g, ' ').trim()
+  const m = t.match(/\S+/g)
+  return m ? m.length : 0
 }
 
 function titlePage(project: any): Paragraph[] {
   const p: Paragraph[] = []
-  p.push(new Paragraph({ spacing: { before: 2400 } , children: [] }))
+  p.push(new Paragraph({ spacing: { before: 2400 }, children: [] }))
   p.push(new Paragraph({
-    alignment: AlignmentType.CENTER, spacing: { line: LINE_14 },
-    children: [new TextRun({ text: project.title, font: 'Georgia', size: 44, bold: true })], // 22pt
+    alignment: AlignmentType.CENTER, spacing: { line: 336 },
+    children: [new TextRun({ text: project.title, font: 'Georgia', size: 44, bold: true })],
   }))
   if (project.subtitle) {
     p.push(new Paragraph({
-      alignment: AlignmentType.CENTER, spacing: { line: LINE_14 },
+      alignment: AlignmentType.CENTER, spacing: { line: 336 },
       children: [new TextRun({ text: project.subtitle, font: 'Georgia', size: 28, italics: true })],
     }))
   }
   if (project.author) {
     p.push(new Paragraph({
-      alignment: AlignmentType.CENTER, spacing: { before: 1200, line: LINE_14 },
+      alignment: AlignmentType.CENTER, spacing: { before: 1200, line: 336 },
       children: [new TextRun({ text: project.author, font: 'Georgia', size: 28 })],
     }))
   }
   if (project.isbn) {
     p.push(new Paragraph({
-      alignment: AlignmentType.CENTER, spacing: { before: 600, line: LINE_14 },
+      alignment: AlignmentType.CENTER, spacing: { before: 600, line: 336 },
       children: [new TextRun({ text: 'ISBN ' + project.isbn, font: 'Georgia', size: 22 })],
     }))
   }
   if (project.copyright) {
     p.push(new Paragraph({
-      alignment: AlignmentType.CENTER, spacing: { before: 200, line: LINE_14 },
+      alignment: AlignmentType.CENTER, spacing: { before: 200, line: 336 },
       children: [new TextRun({ text: project.copyright, font: 'Georgia', size: 22 })],
     }))
   }
   return p
 }
 
+function parsePageSettingsMain(raw: unknown): any {
+  const def = {
+    pageSize: 'A4', customW: 8.27, customH: 11.69, orientation: 'portrait',
+    margins: { top: 1, bottom: 1, left: 1, right: 1 },
+    columns: 1, headerText: '', footerText: '', pageNumber: 'none',
+    differentFirstPage: false, headerDistance: 0.5, footerDistance: 0.5,
+    pageColor: 'white', defaultFont: 'Georgia', defaultSize: 12, lineNumbers: false, exportBackground: false,
+  }
+  if (!raw) return def
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw
+    return { ...def, ...obj, margins: { ...def.margins, ...(obj.margins || {}) } }
+  } catch { return def }
+}
+
+function inchesToTwips(inches: number): number { return Math.round(inches * 1440) }
+
+function pageSectionProperties(settings: any): any {
+  const [wIn, hIn] = settings.pageSize === 'Custom'
+    ? [settings.customW, settings.customH]
+    : PAGE_SIZES[settings.pageSize]
+  const landscape = settings.orientation === 'landscape'
+  const width = inchesToTwips(landscape ? Math.max(wIn, hIn) : Math.min(wIn, hIn))
+  const height = inchesToTwips(landscape ? Math.min(wIn, hIn) : Math.max(wIn, hIn))
+  const props: any = {
+    page: {
+      size: { width, height, orientation: landscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT },
+      margin: {
+        top: inchesToTwips(settings.margins.top), bottom: inchesToTwips(settings.margins.bottom),
+        left: inchesToTwips(settings.margins.left), right: inchesToTwips(settings.margins.right),
+        header: inchesToTwips(settings.headerDistance || 0.5), footer: inchesToTwips(settings.footerDistance || 0.5),
+      },
+    },
+    column: settings.columns > 1 ? { space: 432, count: settings.columns } : undefined,
+    titlePage: settings.differentFirstPage || undefined,
+    lineNumbers: settings.lineNumbers ? { countBy: 1, restart: 'newPage' as any } : undefined,
+  }
+  return props
+}
+
+function pageNumberRun(): TextRun {
+  return new TextRun({ children: [PageNumber.CURRENT], size: 18, color: '888888' })
+}
+
+function buildHeaderFooter(settings: any): { header: Header | undefined; footer: Footer | undefined; firstHeader: Header | undefined; firstFooter: Footer | undefined } {
+  const wantHeader = (settings.headerText || '').length > 0 || (settings.pageNumber || '').startsWith('top')
+  const wantFooter = (settings.footerText || '').length > 0 || (settings.pageNumber || '').startsWith('bottom')
+  const numPos = settings.pageNumber || 'none'
+  const headerPara = new Paragraph({
+    alignment: numPos === 'top-right' ? AlignmentType.RIGHT : AlignmentType.LEFT,
+    tabStops: numPos === 'top-right' ? [{ type: 'right' as any, position: 9000 }] : undefined,
+    children: [
+      ...(settings.headerText ? [new TextRun({ text: settings.headerText, size: 18, color: '888888' })] : []),
+      ...(numPos.startsWith('top') ? [new TextRun({ text: settings.headerText ? '\t' : '', size: 18 }), pageNumberRun()] : []),
+    ],
+  })
+  const footerPara = new Paragraph({
+    alignment: numPos === 'bottom-right' ? AlignmentType.RIGHT : AlignmentType.LEFT,
+    tabStops: numPos === 'bottom-right' ? [{ type: 'right' as any, position: 9000 }] : undefined,
+    children: [
+      ...(settings.footerText ? [new TextRun({ text: settings.footerText, size: 18, color: '888888' })] : []),
+      ...(numPos.startsWith('bottom') ? [new TextRun({ text: settings.footerText ? '\t' : '', size: 18 }), pageNumberRun()] : []),
+    ],
+  })
+  return {
+    header: wantHeader ? new Header({ children: [headerPara] }) : undefined,
+    footer: wantFooter ? new Footer({ children: [footerPara] }) : undefined,
+    firstHeader: new Header({ children: [new Paragraph('')] }),
+    firstFooter: new Footer({ children: [new Paragraph('')] }),
+  }
+}
+
 export async function buildDocx(pid: string, chapterId: string | null): Promise<Buffer> {
   const { project, chapters } = getBook(pid)
+  const settings = parsePageSettingsMain((project as any).page_settings)
+  const builder = new DocxBuilder()
   const children: any[] = []
+  let allFootnotes: Record<number, { children: Paragraph[] }> = {}
+
   if (!chapterId) {
     children.push(...titlePage(project))
     children.push(new Paragraph({ children: [new PageBreak()] }))
@@ -125,110 +462,164 @@ export async function buildDocx(pid: string, chapterId: string | null): Promise<
   const list: any[] = chapterId ? chapters.filter((c: any) => c.id === chapterId) : chapters
   for (const c of list) {
     children.push(new Paragraph({
-      heading: HeadingLevel.HEADING_1, spacing: { line: LINE_14 },
-      children: [new TextRun({ text: c.title, font: 'Georgia' })], // H1 18pt via heading style
+      heading: HeadingLevel.HEADING_1, spacing: { line: 336 }, keepNext: true,
+      children: [new TextRun({ text: c.title, font: 'Georgia' })],
     }))
-    children.push(...contentToParagraphs(c.content_md))
+    const converted = isStoredHtml(c.content_md)
+      ? builder.convert(c.content_md)
+      : { children: legacyMarkdownParagraphs(c.content_md), footnotes: {} }
+    children.push(...converted.children)
+    allFootnotes = { ...allFootnotes, ...converted.footnotes }
   }
+
+  const { header, footer, firstHeader, firstFooter } = buildHeaderFooter(settings)
+  const sectionProps = { ...pageSectionProperties(settings), headers: { default: header, first: firstHeader }, footers: { default: footer, first: firstFooter } }
+
   const doc = new Document({
     styles: {
       default: {
-        document: { run: { font: 'Georgia', size: 24 } },
-        heading1: { run: { font: 'Georgia', size: 36, bold: true } },   // 18pt
-        heading2: { run: { font: 'Georgia', size: 28, bold: true } },   // 14pt
-        heading3: { run: { font: 'Georgia', size: 24, bold: true } },
+        document: { run: { font: settings.defaultFont || 'Georgia', size: (settings.defaultSize || 12) * 2 } },
+        heading1: { run: { font: settings.defaultFont || 'Georgia', size: 36, bold: true } },
+        heading2: { run: { font: settings.defaultFont || 'Georgia', size: 28, bold: true } },
+        heading3: { run: { font: settings.defaultFont || 'Georgia', size: 24, bold: true } },
       },
     },
+    numbering: {
+      config: [{
+        reference: 'eljohn-num',
+        levels: [
+          { level: 0, format: LevelFormat.DECIMAL, text: '%1.', alignment: AlignmentType.START },
+          { level: 1, format: LevelFormat.DECIMAL, text: '%1.%2', alignment: AlignmentType.START },
+          { level: 2, format: LevelFormat.DECIMAL, text: '%1.%2.%3', alignment: AlignmentType.START },
+        ],
+      }],
+    },
+    background: settings.exportBackground && settings.pageColor !== 'white'
+      ? { color: settings.pageColor === 'cream' ? 'FDF6E3' : 'E8E8E8' }
+      : undefined,
+    footnotes: Object.keys(allFootnotes).length ? allFootnotes : undefined,
     features: { updateFields: true },
-    sections: [{ properties: {}, children }],
+    sections: [{ properties: sectionProps, children }],
   })
   return Packer.toBuffer(doc) as unknown as Promise<Buffer>
 }
 
-// ---------- PDF ----------
-
-function sanitizePdf(s: string): string {
-  return (s || '')
-    .replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"')
-    .replace(/[\u2013\u2014]/g, '-').replace(/\u2026/g, '...')
-    .replace(/[^\x00-\x7F]/g, '?')
+// Legacy markdown chapters (not yet opened in the editor) keep their old rendering.
+function legacyMarkdownParagraphs(md: string): Paragraph[] {
+  const out: Paragraph[] = []
+  const lines = (md || '').split(/\r?\n/)
+  let para: string[] = []
+  const flush = () => {
+    if (para.length) {
+      out.push(new Paragraph({ spacing: { line: 336 }, children: [new TextRun({ text: stripInlineMd(para.join(' ')), font: 'Georgia', size: 24 })] }))
+      para = []
+    }
+  }
+  for (const raw of lines) {
+    const line = raw.trimEnd()
+    if (!line.trim()) { flush(); continue }
+    const h = line.match(/^(#{1,3})\s+(.*)$/)
+    if (h) {
+      flush()
+      const level = h[1].length === 1 ? HeadingLevel.HEADING_1 : h[1].length === 2 ? HeadingLevel.HEADING_2 : HeadingLevel.HEADING_3
+      out.push(new Paragraph({ heading: level, spacing: { line: 336 }, children: [new TextRun({ text: h[2], font: 'Georgia' })] }))
+      continue
+    }
+    if (/^>\s?/.test(line)) {
+      flush()
+      out.push(new Paragraph({
+        spacing: { line: 336 }, indent: { left: 480 },
+        children: [new TextRun({ text: line.replace(/^>\s?/, ''), font: 'Georgia', size: 24, italics: true })],
+      }))
+      continue
+    }
+    if (/^[-*]\s+/.test(line)) {
+      flush()
+      out.push(new Paragraph({
+        spacing: { line: 336 }, bullet: { level: 0 },
+        children: [new TextRun({ text: line.replace(/^[-*]\s+/, ''), font: 'Georgia', size: 24 })],
+      }))
+      continue
+    }
+    para.push(line)
+  }
+  flush()
+  return out
 }
 
-export async function buildPdf(pid: string): Promise<Buffer> {
+function stripInlineMd(s: string): string {
+  return s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1').replace(/~~(.+?)~~/g, '$1')
+    .replace(/`(.+?)`/g, '$1').replace(/<u>(.+?)<\/u>/g, '$1')
+    .replace(/<div align="(left|center|right)">\n?([\s\S]*?)\n?<\/div>/g, '$2')
+    .replace(/\[(.+?)\]\(.+?\)/g, '$1')
+}
+
+// ---------- PDF print HTML (rendered by the Chromium engine in main.ts) ----------
+
+export function buildPrintHtml(pid: string, chapterId: string | null): string {
   const { project, chapters } = getBook(pid)
-  const pdf = await PDFDocument.create()
-  pdf.setTitle(project.title || 'Manuscript')
-  if (project.author) pdf.setAuthor(project.author)
-  const font = await pdf.embedFont(StandardFonts.TimesRoman)
-  const bold = await pdf.embedFont(StandardFonts.TimesRomanBold)
-  const W = 612, H = 792, M = 72
-  const size = 12, lineH = size * 1.4
-  let page = pdf.addPage([W, H])
-  let y = H - M
-
-  const newPage = () => { page = pdf.addPage([W, H]); y = H - M }
-  const ensure = (h: number) => { if (y - h < M) newPage() }
-  const drawLine = (text: string, f: typeof font, sz: number, lh: number) => {
-    ensure(lh)
-    page.drawText(text, { x: M, y: y - sz, size: sz, font: f, color: rgb(0, 0, 0) })
-    y -= lh
-  }
-  const wrap = (text: string, f: typeof font, sz: number, maxW: number): string[] => {
-    const words = text.split(/\s+/).filter(Boolean)
-    const lines: string[] = []
-    let cur = ''
-    for (const w of words) {
-      const test = cur ? cur + ' ' + w : w
-      if (f.widthOfTextAtSize(test, sz) <= maxW) cur = test
-      else { if (cur) lines.push(cur); cur = w }
-    }
-    if (cur) lines.push(cur)
-    return lines
-  }
-
-  // Title page
-  const title = sanitizePdf(project.title)
-  const tLines = wrap(title, bold, 22, W - 2 * M)
-  y = H / 2 + 60
-  for (const l of tLines) {
-    const w = bold.widthOfTextAtSize(l, 22)
-    page.drawText(l, { x: (W - w) / 2, y, size: 22, font: bold })
-    y -= 30
-  }
-  if (project.subtitle) {
-    y -= 10
-    for (const l of wrap(sanitizePdf(project.subtitle), font, 14, W - 2 * M)) {
-      const w = font.widthOfTextAtSize(l, 14)
-      page.drawText(l, { x: (W - w) / 2, y, size: 14, font })
-      y -= 20
-    }
-  }
-  if (project.author) {
-    y -= 30
-    const w = font.widthOfTextAtSize(project.author, 14)
-    page.drawText(sanitizePdf(project.author), { x: (W - w) / 2, y, size: 14, font })
-  }
-
-  // Chapters
-  for (const c of chapters) {
-    newPage()
-    y -= 12
-    for (const l of wrap(sanitizePdf(c.title), bold, 18, W - 2 * M)) drawLine(l, bold, 18, 24)
-    y -= 10
-    for (const raw of (c.content_md || '').split(/\r?\n/)) {
-      const line = raw.trim()
-      if (!line) { y -= lineH / 2; continue }
-      const h = line.match(/^(#{1,3})\s+(.*)$/)
-      if (h) {
-        y -= 6
-        for (const l of wrap(sanitizePdf(h[2]), bold, h[1].length === 1 ? 16 : 13, W - 2 * M)) drawLine(l, bold, h[1].length === 1 ? 16 : 13, 22)
-        continue
+  const settings = parsePageSettingsMain((project as any).page_settings)
+  const list: any[] = chapterId ? chapters.filter((c: any) => c.id === chapterId) : chapters
+  const body: string[] = []
+  if (!chapterId) {
+    body.push(`<div class="titlepage"><h1 class="book-title">${esc(project.title)}</h1>`)
+    if (project.subtitle) body.push(`<p class="book-subtitle">${esc(project.subtitle)}</p>`)
+    if (project.author) body.push(`<p class="book-author">${esc(project.author)}</p>`)
+    if (project.isbn) body.push(`<p class="book-meta">ISBN ${esc(project.isbn)}</p>`)
+    if (project.copyright) body.push(`<p class="book-meta">${esc(project.copyright)}</p>`)
+    body.push('</div>')
+    // static TOC
+    body.push('<div class="toc-page"><h1>Contents</h1>')
+    for (const c of list) {
+      body.push(`<p class="toc-item">${esc(c.title)}</p>`)
+      if (isStoredHtml(c.content_md)) {
+        const root = parse(c.content_md)
+        for (const h of root.querySelectorAll('h1, h2')) {
+          body.push(`<p class="toc-item toc-l2">${esc(h.text)}</p>`)
+        }
       }
-      const clean = sanitizePdf(stripInlineMd(line))
-      for (const l of wrap(clean, font, size, W - 2 * M)) drawLine(l, font, size, lineH)
     }
+    body.push('</div>')
   }
-  return Buffer.from(await pdf.save())
+  for (const c of list) {
+    body.push(`<h1>${esc(c.title)}</h1>`)
+    const inner = isStoredHtml(c.content_md) ? c.content_md : `<p>${esc(stripInlineMd(c.content_md || ''))}</p>`
+    body.push(settings.columns > 1 ? `<div class="book-columns">${inner}</div>` : inner)
+  }
+  const bg = settings.exportBackground && settings.pageColor === 'cream' ? '#fdf6e3' : settings.exportBackground && settings.pageColor === 'lightgrey' ? '#e8e8e8' : '#ffffff'
+  const font = settings.defaultFont || 'Georgia'
+  const cols = settings.columns > 1 ? `.book-columns { column-count: ${settings.columns}; column-gap: 24pt }` : ''
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+    * { box-sizing: border-box }
+    body { font-family: '${font}', Georgia, serif; font-size: ${settings.defaultSize || 12}pt; line-height: 1.5; color: #111; background: ${bg}; margin: 0 }
+    ${cols}
+    h1 { font-size: 18pt; margin: 0 0 12pt; page-break-before: always; page-break-after: avoid }
+    h2 { font-size: 14pt; margin: 14pt 0 8pt; page-break-after: avoid }
+    h3 { font-size: 12pt; margin: 12pt 0 6pt; page-break-after: avoid }
+    p { margin: 0 0 8pt; text-align: justify }
+    blockquote { margin: 8pt 0 8pt 24pt; font-style: italic }
+    pre { background: #f2f2f2; font-family: 'Courier New', monospace; font-size: 10pt; padding: 6pt }
+    table { border-collapse: collapse; width: 100% }
+    td, th { border: 1px solid #999; padding: 4pt 6pt }
+    hr { border: none; border-bottom: 1px solid #888 }
+    .pagebreak { page-break-after: always }
+    .img-ph { color: #888; text-align: center; border: 1px dashed #bbb; padding: 10pt; margin: 8pt 0 }
+    .caption { font-size: 10pt; color: #666; text-align: center; font-style: italic }
+    sup.fn { font-size: 8pt }
+    .st-title { font-size: 22pt; font-weight: bold; text-align: center }
+    .titlepage { text-align: center; page-break-after: always }
+    .book-title { font-size: 22pt; font-weight: bold; margin-top: 200pt; page-break-before: auto }
+    .book-subtitle { font-size: 14pt; font-style: italic }
+    .book-author { font-size: 14pt; margin-top: 40pt }
+    .book-meta { font-size: 11pt; color: #444 }
+    .toc-page { page-break-after: always }
+    .toc-item { text-align: left; margin: 4pt 0 }
+    .toc-l2 { margin-left: 18pt; font-size: 11pt }
+  </style></head><body>${body.join('\n')}</body></html>`
+}
+
+function esc(s: string): string {
+  return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
 // ---------- JSON full dump ----------
@@ -281,33 +672,14 @@ export function restoreBackup(zipPath: string): { projectId: string; title: stri
   const dump = JSON.parse(dumpEntry.getData().toString('utf8'))
   const meta = (dump.projects && dump.projects[0]) || null
   if (!meta) throw new Error('Backup contains no project')
-  const oldId = meta.id
-  // restore under a fresh folder id to avoid clobbering an existing project
   const newId = slugify(meta.title) + '-r' + nowIso().slice(11, 19).replace(/[:.]/g, '') + Math.random().toString(36).slice(2, 5)
   const dir = path.join(projectDir(''), '..', 'projects', newId)
   fs.mkdirSync(dir, { recursive: true })
   zip.extractEntryTo('project/', dir, false, true)
   const dbPath = path.join(dir, 'project.db')
   if (!fs.existsSync(dbPath)) throw new Error('Backup ZIP has no project.db')
-  // rewrite ids inside the restored DB so the restored copy is independent
   const Database = require('better-sqlite3')
   const db = new Database(dbPath)
-  const rewire = (table: string, cols: string[]) => {
-    const rows = db.prepare(`SELECT rowid, * FROM ${table}`).all() as any[]
-    for (const r of rows) {
-      const set: string[] = []
-      const vals: any[] = []
-      if (cols.includes('id')) { set.push('id=?'); vals.push(newId + '-' + (r.id || '').slice(-8)) }
-      if (cols.includes('project_id')) { set.push('project_id=?'); vals.push(newId) }
-      if (cols.includes('chapter_id') && r.chapter_id) { set.push('chapter_id=?'); vals.push(newId + '-' + (r.chapter_id || '').slice(-8)) }
-      if (cols.includes('linked_chapter') && r.linked_chapter) { set.push('linked_chapter=?'); vals.push(newId + '-' + (r.linked_chapter || '').slice(-8)) }
-      if (set.length) {
-        vals.push(r.rowid)
-        db.prepare(`UPDATE ${table} SET ${set.join(', ')} WHERE rowid=?`).run(...vals)
-      }
-    }
-  }
-  // remap chapter references first (chapter ids referenced in other tables)
   const chapters = db.prepare('SELECT id FROM chapters').all() as any[]
   const chapterMap = new Map<string, string>()
   for (const c of chapters) chapterMap.set(c.id, newId + '-' + c.id.slice(-8))
@@ -326,3 +698,7 @@ export function restoreBackup(zipPath: string): { projectId: string; title: stri
   db.close()
   return { projectId: newId, title: meta.title }
 }
+
+// keep tree-shaking honest: countWords re-export for main.ts
+export { stripTagsForCount as htmlWordCount }
+export { convertInchesToTwip }

@@ -84,6 +84,8 @@ export function openProjectDb(id: string, title?: string): Database.Database {
   db.exec(SCHEMA)
   // migration for DBs created before the daily_goal column existed
   try { db.exec('ALTER TABLE projects ADD COLUMN daily_goal INTEGER DEFAULT 1000') } catch { /* exists */ }
+  // migration: per-project page layout settings (page size, margins, orientation, columns, headers)
+  try { db.exec("ALTER TABLE projects ADD COLUMN page_settings TEXT DEFAULT ''") } catch { /* exists */ }
   dbs.set(id, db)
   return db
 }
@@ -122,7 +124,9 @@ export function nowIso(): string {
 }
 
 export function countWords(t: string): number {
-  const m = (t || '').trim().match(/\S+/g)
+  // rich HTML chapters store markup in content_md; strip tags before counting
+  const stripped = (t || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ')
+  const m = stripped.trim().match(/\S+/g)
   return m ? m.length : 0
 }
 

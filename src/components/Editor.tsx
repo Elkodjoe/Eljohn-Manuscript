@@ -2,10 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Chapter, Project, Version, Comment, TrackedChange, GlossaryTerm } from '../types'
 import { CHAPTER_STATUSES } from '../types'
 import { api, countWords } from '../lib/db'
-import { mdToHtml } from '../lib/markdown'
 import { diffLines } from '../lib/diff'
 import { suggestImprovements, checkConnection, proofCheck, type Suggestion } from '../lib/localAi'
 import Modal from './Modal'
+import PageSetupModal from './PageSetupModal'
+import PrintPreview from './PrintPreview'
+import {
+  mdToEditableHtml, htmlToText, countHtmlWords,
+  buildOffsetMap, rangeForOffset, placeCaretAtOffset, caretTextOffset, type OffsetMap,
+  applyFontSize, applyFontFamily, applyForeColor, applyHiliteColor, applyInline,
+  selectedBlocks, setLineSpacing, setParagraphSpacing, setFirstLineIndent, changeIndent,
+  clearAllFormatting, applyBlockStyle, currentBlockStyle, renumberFootnotes,
+  buildTocHtml, insertHtmlAtCaret, makeTable, escapeHtml,
+  parsePageSettings, type PageSettings,
+} from '../lib/rich'
 
 type Props = {
   project: Project
@@ -17,15 +27,22 @@ type Props = {
   focusMode: boolean
 }
 
-type HistoryEntry = { text: string; sel: number }
+type Snapshot = { html: string; caret: number }
 
-const FONT_SIZES = [10, 12, 14, 16, 18, 22]
+const FONT_FAMILIES = ['Georgia', 'Times New Roman', 'Garamond', 'Arial', 'Calibri', 'Verdana', 'Courier New', 'Comic Sans MS']
+const FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 22, 28, 36, 48, 72]
+const FONT_COLORS = ['#000000', '#c00000', '#0000cc', '#007a33', '#d4a017', '#7b2d8b', '#808080', '#ffffff']
+const HILITE_COLORS = ['#ffff00', '#92d050', '#ffc0cb', '#00b0f0', '#ffa500', '#d9d9d9']
+const STYLE_LABELS: [string, string][] = [
+  ['normal', 'Normal'], ['title', 'Title'], ['h1', 'Heading 1'], ['h2', 'Heading 2'],
+  ['h3', 'Heading 3'], ['quote', 'Quote'], ['caption', 'Caption'], ['code', 'Code'],
+]
 
 export default function Editor({ project, chapter, projectWords, glossary, onChanged, onToggleFocus, focusMode }: Props) {
-  const [text, setText] = useState(chapter.content_md)
+  const [settings, setSettings] = useState<PageSettings>(() => parsePageSettings((project as any).page_settings))
+  const [html, setHtml] = useState<string>(() => mdToEditableHtml(chapter.content_md, glossary.map(g => g.term)))
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved')
   const [savedAt, setSavedAt] = useState<string>('')
-  const [showPreview, setShowPreview] = useState(false)
   const [versions, setVersions] = useState<Version[]>([])
   const [showVersions, setShowVersions] = useState(false)
   const [diffFor, setDiffFor] = useState<Version | null>(null)
@@ -37,7 +54,6 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const [suggestion, setSuggestion] = useState<{ term: string; x: number; y: number } | null>(null)
   const [modal, setModal] = useState<{ title: string; label: string; value: string; onOk: (text: string) => void } | null>(null)
 
-  // Word-like editing state
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const [replaceText, setReplaceText] = useState('')
@@ -45,45 +61,55 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [findIdx, setFindIdx] = useState(0)
   const [selWords, setSelWords] = useState(0)
-  const [fontSize, setFontSize] = useState<number>(() => {
-    const v = localStorage.getItem('eljohn-font-size')
-    return v ? parseInt(v, 10) : 14
+  const [historyTick, setHistoryTick] = useState(0)
+
+  const [fontFamily, setFontFamily] = useState(settings.defaultFont)
+  const [fontSize, setFontSize] = useState<number>(settings.defaultSize)
+  const [styleName, setStyleName] = useState('normal')
+  const [zoom, setZoom] = useState(1)
+  const [showMarks, setShowMarks] = useState(false)
+  const [theme, setTheme] = useState<'light' | 'dark'>('dark')
+  const [view, setView] = useState<'draft' | 'pages'>('draft')
+  const [showPageSetup, setShowPageSetup] = useState(false)
+  const [showPrintPreview, setShowPrintPreview] = useState(false)
+  const [colorMenu, setColorMenu] = useState<'font' | 'hilite' | null>(null)
+  const [recentColors, setRecentColors] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('eljohn-recent-colors') || '[]') } catch { return [] }
   })
-  const [historyTick, setHistoryTick] = useState(0) // re-render undo/redo buttons
 
-  const taRef = useRef<HTMLTextAreaElement>(null)
-  const mirrorRef = useRef<HTMLDivElement>(null)
+  const editRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const latestText = useRef(text)
-  latestText.current = text
+  const latestHtml = useRef(html)
+  latestHtml.current = html
 
-  // custom undo/redo history
-  const pastRef = useRef<HistoryEntry[]>([])
-  const futureRef = useRef<HistoryEntry[]>([])
-  const lastPushTime = useRef(0)
+  const pastRef = useRef<Snapshot[]>([])
+  const futureRef = useRef<Snapshot[]>([])
+  const snapshotRef = useRef(html) // html before the current mutation burst
+  const burstTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const suppressHistory = useRef(false)
 
-  // tracks the chapter the pending edits belong to, so a chapter switch
-  // never writes the old chapter's text into the new chapter's row
   const prevChapterRef = useRef<{ id: string; content: string }>({ id: chapter.id, content: chapter.content_md })
+  const mapRef = useRef<OffsetMap | null>(null)
 
-  // reset when switching chapters
+  // ---------- load chapter (migrate legacy markdown) ----------
   useEffect(() => {
     const prev = prevChapterRef.current
     if (prev.id !== chapter.id) {
       if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
-      if (latestText.current !== prev.content && saveState !== 'saving') {
-        api.updateChapter(project.id, prev.id, { content_md: latestText.current }).then(() => onChanged())
+      if (latestHtml.current !== prev.content && saveState !== 'saving') {
+        api.updateChapter(project.id, prev.id, { content_md: latestHtml.current }).then(() => onChanged())
       }
     }
     prevChapterRef.current = { id: chapter.id, content: chapter.content_md }
-    setText(chapter.content_md)
+    const loaded = mdToEditableHtml(chapter.content_md, glossary.map(g => g.term))
+    setHtml(loaded)
+    snapshotRef.current = loaded
+    pastRef.current = []
+    futureRef.current = []
     setSaveState('saved')
     setDiffFor(null)
     setProofIssues(null)
     setAiSuggestions([])
-    pastRef.current = []
-    futureRef.current = []
     setHistoryTick(t => t + 1)
     loadMetaData(chapter.id)
   }, [chapter.id])
@@ -96,243 +122,252 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
 
   const loadMetaData = useCallback(async (cid: string) => {
     setComments((await api.listComments(project.id)).filter((c: Comment) => c.chapter_id === cid))
-    setTracked((await api.listTracked(project.id)).filter((t: TrackedChange) => t.chapter_id === cid))
+    setTracked((await api.listTracked(project.id)).filter((t: TrackedChange) => c2t(t).chapter_id === cid))
   }, [project.id])
 
-  // autosave: debounce 3s
-  const save = useCallback(async () => {
-    setSaveState('saving')
-    await api.updateChapter(project.id, chapter.id, { content_md: latestText.current })
-    setSaveState('saved')
-    setSavedAt(new Date().toLocaleTimeString())
-    onChanged()
-  }, [project.id, chapter.id, onChanged])
+  function c2t(t: TrackedChange) { return t }
 
-  const flushSave = useCallback(() => {
-    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
-    if (latestText.current !== chapter.content_md && saveState !== 'saving') {
-      api.updateChapter(project.id, chapter.id, { content_md: latestText.current }).then(() => onChanged())
+  // ---------- undo/redo history over HTML snapshots ----------
+  useEffect(() => {
+    const root = editRef.current
+    if (!root) return
+    const obs = new MutationObserver(() => {
+      if (suppressHistory.current) return
+      if (burstTimer.current) clearTimeout(burstTimer.current)
+      burstTimer.current = setTimeout(() => {
+        burstTimer.current = null
+        const pre = snapshotRef.current
+        const now = latestHtml.current
+        if (pre === now) return
+        pastRef.current.push({ html: pre, caret: 0 })
+        if (pastRef.current.length > 100) pastRef.current.shift()
+        futureRef.current = []
+        snapshotRef.current = now
+        setHistoryTick(t => t + 1)
+      }, 350)
+    })
+    obs.observe(root, { childList: true, characterData: true, subtree: true })
+    return () => obs.disconnect()
+  }, [chapter.id])
+
+  function setEditorHtml(h: string, caret?: number) {
+    const root = editRef.current
+    suppressHistory.current = true
+    setHtml(h)
+    snapshotRef.current = h
+    if (root) {
+      root.innerHTML = h
+      renumberFootnotes(root)
     }
-  }, [project.id, chapter.id, chapter.content_md, saveState, onChanged])
-
-  function pushHistory(prev: string, sel: number, coalesce: boolean) {
-    if (suppressHistory.current) return
-    const now = Date.now()
-    if (coalesce && now - lastPushTime.current < 600 && pastRef.current.length > 0) {
-      // merge rapid typing into one history step — keep the earliest snapshot
-      return
-    }
-    pastRef.current.push({ text: prev, sel })
-    if (pastRef.current.length > 200) pastRef.current.shift()
-    lastPushTime.current = now
-    futureRef.current = []
-    setHistoryTick(t => t + 1)
-  }
-
-  // all text changes flow through here: history + autosave
-  function applyText(next: string, opts: { coalesce?: boolean } = {}) {
-    pushHistory(latestText.current, taRef.current?.selectionStart ?? 0, opts.coalesce ?? false)
-    setText(next)
-    setSaveState('dirty')
-    if (timerRef.current) clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
+    setTimeout(() => {
+      if (root && caret !== undefined) placeCaretAtOffset(root, caret)
+      suppressHistory.current = false
+    }, 0)
   }
 
   function undo() {
     const prev = pastRef.current.pop()
     if (!prev) return
-    futureRef.current.push({ text: latestText.current, sel: taRef.current?.selectionStart ?? 0 })
-    lastPushTime.current = 0
-    suppressHistory.current = true
-    setText(prev.text)
-    setSaveState('dirty')
-    if (timerRef.current) clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
-    setTimeout(() => {
-      const ta = taRef.current
-      if (ta) { ta.focus(); ta.setSelectionRange(prev.sel, prev.sel) }
-      suppressHistory.current = false
-    }, 0)
+    const root = editRef.current
+    const caret = root ? caretTextOffset(root) : 0
+    futureRef.current.push({ html: latestHtml.current, caret })
+    markDirty()
+    setEditorHtml(prev.html, prev.caret)
     setHistoryTick(t => t + 1)
   }
 
   function redo() {
     const nxt = futureRef.current.pop()
     if (!nxt) return
-    pastRef.current.push({ text: latestText.current, sel: taRef.current?.selectionStart ?? 0 })
-    lastPushTime.current = 0
-    suppressHistory.current = true
-    setText(nxt.text)
-    setSaveState('dirty')
-    if (timerRef.current) clearTimeout(timerRef.current)
-    timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
-    setTimeout(() => {
-      const ta = taRef.current
-      if (ta) { ta.focus(); ta.setSelectionRange(nxt.sel, nxt.sel) }
-      suppressHistory.current = false
-    }, 0)
+    const root = editRef.current
+    const caret = root ? caretTextOffset(root) : 0
+    pastRef.current.push({ html: latestHtml.current, caret })
+    markDirty()
+    setEditorHtml(nxt.html, nxt.caret)
     setHistoryTick(t => t + 1)
   }
 
-  function onTextChange(v: string) {
-    applyText(v, { coalesce: true })
+  // ---------- autosave ----------
+  const save = useCallback(async () => {
+    setSaveState('saving')
+    await api.updateChapter(project.id, chapter.id, { content_md: latestHtml.current })
+    setSaveState('saved')
+    setSavedAt(new Date().toLocaleTimeString())
+    onChanged()
+  }, [project.id, chapter.id, onChanged])
 
-    // glossary autocomplete
-    const ta = taRef.current
-    if (ta) {
-      const upto = v.slice(0, ta.selectionStart)
-      const wordMatch = upto.match(/(\w{3,})$/)
-      if (wordMatch) {
-        const term = glossary.find(g => g.term.toLowerCase().startsWith(wordMatch[1].toLowerCase()) && g.term.toLowerCase() !== wordMatch[1].toLowerCase())
-        if (term) {
-          const pos = ta.getBoundingClientRect()
-          setSuggestion({ term: term.term, x: Math.min(pos.width - 220, 300), y: 40 })
-          return
-        }
-      }
-      setSuggestion(null)
-    }
+  function markDirty() {
+    setSaveState('dirty')
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => { timerRef.current = null; save() }, 3000)
   }
 
-  function acceptSuggestion() {
-    if (!suggestion || !taRef.current) return
-    const ta = taRef.current
-    const pos = ta.selectionStart
-    const upto = text.slice(0, pos)
+  const flushSave = useCallback(() => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+    if (latestHtml.current !== chapter.content_md && saveState !== 'saving') {
+      api.updateChapter(project.id, chapter.id, { content_md: latestHtml.current }).then(() => onChanged())
+    }
+  }, [project.id, chapter.id, chapter.content_md, saveState, onChanged])
+
+  // ---------- editor events ----------
+  function onInput() {
+    const root = editRef.current
+    if (!root) return
+    setHtml(root.innerHTML)
+    renumberFootnotes(root)
+    markDirty()
+    glossarySuggest(root)
+  }
+
+  function glossarySuggest(root: HTMLDivElement) {
+    const off = caretTextOffset(root)
+    const map = buildOffsetMap(root)
+    mapRef.current = map
+    const upto = map.text.slice(0, off)
     const m = upto.match(/(\w{3,})$/)
     if (m) {
-      const start = pos - m[1].length
-      const next = text.slice(0, start) + suggestion.term + text.slice(pos)
-      applyText(next)
-      setTimeout(() => { ta.focus(); ta.setSelectionRange(start + suggestion.term.length, start + suggestion.term.length) }, 0)
+      const term = glossary.find(g => g.term.toLowerCase().startsWith(m[1].toLowerCase()) && g.term.toLowerCase() !== m[1].toLowerCase())
+      if (term) { setSuggestion({ term: term.term, x: 300, y: 40 }); return }
     }
     setSuggestion(null)
   }
 
-  // ---- clipboard buttons ----
-  function doCopy() {
-    const ta = taRef.current
-    if (!ta || ta.selectionStart === ta.selectionEnd) return
-    const sel = text.slice(ta.selectionStart, ta.selectionEnd)
-    api.writeClipboard(sel)
+  function acceptSuggestion() {
+    const root = editRef.current
+    if (!suggestion || !root) return
+    const map = buildOffsetMap(root)
+    const off = caretTextOffset(root)
+    const m = map.text.slice(0, off).match(/(\w{3,})$/)
+    if (m) {
+      const range = rangeForOffset(root, map, off - m[1].length, off)
+      if (range) {
+        range.deleteContents()
+        range.insertNode(document.createTextNode(suggestion.term))
+        placeCaretAtOffset(root, off - m[1].length + suggestion.term.length)
+        onInput()
+      }
+    }
+    setSuggestion(null)
   }
 
-  async function doCut() {
-    const ta = taRef.current
-    if (!ta || ta.selectionStart === ta.selectionEnd) return
-    const { selectionStart: s, selectionEnd: e } = ta
-    api.writeClipboard(text.slice(s, e))
-    const next = text.slice(0, s) + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s, s) }, 0)
+  function onSelectChange() {
+    const root = editRef.current
+    if (!root) return
+    const sel = window.getSelection()
+    if (!sel || sel.rangeCount === 0 || !root.contains(sel.anchorNode)) { setSelWords(0); return }
+    const s = sel.toString()
+    setSelWords(countWords(s))
+    setStyleName(currentBlockStyle(root) as any)
   }
 
+  useEffect(() => {
+    document.addEventListener('selectionchange', onSelectChange)
+    return () => document.removeEventListener('selectionchange', onSelectChange)
+  })
+
+  async function doCopy() { document.execCommand('copy') }
+  async function doCut() { document.execCommand('cut'); onInput() }
   async function doPaste() {
-    const ta = taRef.current
-    if (!ta) return
-    const clip = await api.readClipboard()
-    if (!clip) return
-    const s = ta.selectionStart, e = ta.selectionEnd
-    const next = text.slice(0, s) + clip + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + clip.length, s + clip.length) }, 0)
+    const clipHtml = await (api as any).readClipboardHtml?.()
+    if (clipHtml) { insertHtmlAtCaret(editRef.current!, clipHtml); onInput(); return }
+    await doPastePlain()
   }
-
-  // paste as plain text: textarea is already plain text, so strip markdown-facing artifacts
   async function doPastePlain() {
-    const ta = taRef.current
-    if (!ta) return
     const clip = await api.readClipboard()
     if (!clip) return
     const clean = clip.replace(/\r\n/g, '\n').replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"').replace(/\u00A0/g, ' ')
-    const s = ta.selectionStart, e = ta.selectionEnd
-    const next = text.slice(0, s) + clean + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + clean.length, s + clean.length) }, 0)
+    const paras = clean.split(/\n{2,}/).map((p: string) =>
+      '<p>' + p.split('\n').map((l: string) => escapeHtml(l) || '<br>').join('<br>') + '</p>'
+    ).join('')
+    insertHtmlAtCaret(editRef.current!, paras)
+    onInput()
   }
 
-  // ---- toolbar / keyboard formatting ----
-  function wrapSelection(before: string, after: string = before, placeholder = 'text') {
-    const ta = taRef.current
-    if (!ta) return
-    const { selectionStart: s, selectionEnd: e } = ta
-    const sel = text.slice(s, e) || placeholder
-    const next = text.slice(0, s) + before + sel + after + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + before.length, s + before.length + sel.length) }, 0)
+  function onPaste(e: React.ClipboardEvent) {
+    e.preventDefault()
+    const dt = e.clipboardData
+    const h = dt.getData('text/html')
+    if (h) {
+      insertHtmlAtCaret(editRef.current!, h)
+      onInput()
+    } else {
+      const t = dt.getData('text/plain')
+      if (t) {
+        const paras = t.split(/\n{2,}/).map((p: string) =>
+          '<p>' + p.split('\n').map((l: string) => escapeHtml(l) || '<br>').join('<br>') + '</p>'
+        ).join('')
+        insertHtmlAtCaret(editRef.current!, paras)
+        onInput()
+      }
+    }
   }
 
-  function linePrefix(prefix: string) {
-    const ta = taRef.current
-    if (!ta) return
-    const s = ta.selectionStart
-    const lineStart = text.lastIndexOf('\n', s - 1) + 1
-    const next = text.slice(0, lineStart) + prefix + text.slice(lineStart)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s + prefix.length, s + prefix.length) }, 0)
+  // ---------- formatting ----------
+  function fmt(cmd: string) {
+    editRef.current?.focus()
+    applyInline(cmd)
+    onInput()
   }
 
-  function numberedList() {
-    const ta = taRef.current
-    if (!ta) return
-    const { selectionStart: s, selectionEnd: e } = ta
-    const lineStart = text.lastIndexOf('\n', s - 1) + 1
-    const lineEnd = e >= text.length ? text.length : (text.indexOf('\n', e) === -1 ? text.length : text.indexOf('\n', e))
-    const block = text.slice(lineStart, lineEnd)
-    const numbered = block.split('\n').map((l, i) => `${i + 1}. ${l.replace(/^(\d+\.\s+|-\s+)/, '')}`).join('\n')
-    const next = text.slice(0, lineStart) + numbered + text.slice(lineEnd)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(lineStart, lineStart + numbered.length) }, 0)
+  function doFontSize(px: number) {
+    setFontSize(px)
+    editRef.current?.focus()
+    applyFontSize(editRef.current!, px)
+    onInput()
   }
 
-  function alignSelection(mode: 'left' | 'center' | 'right') {
-    const ta = taRef.current
-    if (!ta) return
-    const { selectionStart: s, selectionEnd: e } = ta
-    const sel = text.slice(s, e)
-    if (!sel) return
-    const wrapped = `<div align="${mode}">\n${sel}\n</div>`
-    const next = text.slice(0, s) + wrapped + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s, s + wrapped.length) }, 0)
+  function doFontFamily(f: string) {
+    setFontFamily(f)
+    editRef.current?.focus()
+    applyFontFamily(editRef.current!, f)
+    onInput()
   }
 
-  function clearFormatting() {
-    const ta = taRef.current
-    if (!ta) return
-    let { selectionStart: s, selectionEnd: e } = ta
-    let target: string
-    let whole = false
-    if (s === e) { target = text; whole = true; s = 0; e = text.length } else { target = text.slice(s, e) }
-    const stripped = target
-      .replace(/\*\*(.+?)\*\*/g, '$1')
-      .replace(/\*(.+?)\*/g, '$1')
-      .replace(/~~(.+?)~~/g, '$1')
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/<u>(.+?)<\/u>/g, '$1')
-      .replace(/<div align="(left|center|right)">\n?([\s\S]*?)\n?<\/div>/g, '$2')
-      .replace(/^#{1,3}\s+/gm, '')
-      .replace(/^>\s?/gm, '')
-      .replace(/^-\s+/gm, '')
-      .replace(/^\d+\.\s+/gm, '')
-    const next = whole ? stripped : text.slice(0, s) + stripped + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); ta.setSelectionRange(s, s + stripped.length) }, 0)
+  function doForeColor(c: string) {
+    editRef.current?.focus()
+    applyForeColor(c)
+    pushRecentColor(c)
+    setColorMenu(null)
+    onInput()
   }
 
-  function insertLink() {
-    const ta = taRef.current
-    if (!ta) return
-    const { selectionStart: s, selectionEnd: e } = ta
-    const sel = text.slice(s, e)
-    const label = sel || 'link text'
-    const snippet = `[${label}](url)`
-    const next = text.slice(0, s) + snippet + text.slice(e)
-    applyText(next)
-    setTimeout(() => { ta.focus(); const u = s + label.length + 3; ta.setSelectionRange(u, u + 3) }, 0)
+  function doHiliteColor(c: string) {
+    editRef.current?.focus()
+    applyHiliteColor(c)
+    if (c) pushRecentColor(c)
+    setColorMenu(null)
+    onInput()
   }
 
-  // ---- find & replace ----
+  function pushRecentColor(c: string) {
+    setRecentColors(list => {
+      const next = [c, ...list.filter(x => x !== c)].slice(0, 6)
+      localStorage.setItem('eljohn-recent-colors', JSON.stringify(next))
+      return next
+    })
+  }
+
+  function doAlign(mode: 'left' | 'center' | 'right' | 'justify') {
+    editRef.current?.focus()
+    document.execCommand('justify' + mode[0].toUpperCase() + mode.slice(1))
+    onInput()
+  }
+
+  function doBlockStyle(s: string) {
+    editRef.current?.focus()
+    applyBlockStyle(editRef.current!, s as any)
+    setStyleName(s)
+    onInput()
+  }
+
+  // ---------- find & replace ----------
+  const map = useMemo(() => buildOffsetMapFor(html), [html])
+  function buildOffsetMapFor(h: string): OffsetMap {
+    const d = document.createElement('div')
+    d.innerHTML = h
+    return buildOffsetMap(d as HTMLElement)
+  }
+
   function getMatches(hay: string, needle: string): number[] {
     if (!needle) return []
     const out: number[] = []
@@ -343,13 +378,13 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     return out
   }
 
-  const matches = useMemo(() => getMatches(text, findText), [text, findText, caseSensitive])
+  const matches = useMemo(() => getMatches(map.text, findText), [map, findText, caseSensitive])
 
   function openFind(withReplace: boolean) {
     setFindOpen(true)
     setShowReplace(withReplace)
-    const ta = taRef.current
-    if (ta && ta.selectionStart !== ta.selectionEnd) setFindText(text.slice(ta.selectionStart, ta.selectionEnd))
+    const sel = window.getSelection()
+    if (sel && !sel.isCollapsed) setFindText(sel.toString())
     setTimeout(() => document.getElementById('find-input')?.focus(), 0)
   }
 
@@ -357,85 +392,179 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     setFindOpen(false)
     setShowReplace(false)
     setFindText('')
+    setFindIdx(0)
   }
 
   function focusMatch(idx: number) {
     if (matches.length === 0) return
     const wrapped = ((idx % matches.length) + matches.length) % matches.length
     setFindIdx(wrapped)
-    const start = matches[wrapped]
-    const ta = taRef.current
-    if (ta) { ta.focus(); ta.setSelectionRange(start, start + findText.length) }
+    const root = editRef.current
+    if (!root) return
+    const liveMap = buildOffsetMap(root)
+    const r = rangeForOffset(root, liveMap, matches[wrapped], matches[wrapped] + findText.length)
+    if (r) {
+      const sel = window.getSelection()
+      sel?.removeAllRanges()
+      sel?.addRange(r)
+      const el = (r.startContainer.parentElement || r.startContainer as HTMLElement)
+      el?.scrollIntoView({ block: 'center' })
+    }
   }
 
   function replaceCurrent() {
-    if (matches.length === 0 || !taRef.current) return
-    const start = matches[findIdx % matches.length]
-    const end = start + findText.length
-    const next = text.slice(0, start) + replaceText + text.slice(end)
-    applyText(next)
-    setTimeout(() => {
-      focusMatch(findIdx)
-    }, 0)
+    if (matches.length === 0) return
+    const root = editRef.current
+    if (!root) return
+    const idx = ((findIdx % matches.length) + matches.length) % matches.length
+    const liveMap = buildOffsetMap(root)
+    const r = rangeForOffset(root, liveMap, matches[idx], matches[idx] + findText.length)
+    if (!r) return
+    r.deleteContents()
+    if (replaceText) r.insertNode(document.createTextNode(replaceText))
+    placeCaretAtOffset(root, matches[idx] + replaceText.length)
+    onInput()
+    setTimeout(() => focusMatch(idx), 0)
   }
 
   async function replaceAll() {
     if (matches.length === 0) return
-    // version safety net before a bulk change
     flushSave()
     await api.createVersion(project.id, chapter.id, 'Before Replace All')
     setVersions(await api.listVersions(project.id, chapter.id))
-    const next = caseSensitive
-      ? text.split(findText).join(replaceText)
-      : replaceAllCaseInsensitive(text, findText, replaceText)
-    applyText(next)
+    const root = editRef.current
+    if (!root) return
+    const liveMap = buildOffsetMap(root)
+    // apply from the end so earlier offsets stay valid
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const r = rangeForOffset(root, liveMap, matches[i], matches[i] + findText.length)
+      if (!r) continue
+      r.deleteContents()
+      if (replaceText) r.insertNode(document.createTextNode(replaceText))
+    }
+    onInput()
     setFindIdx(0)
   }
 
-  function replaceAllCaseInsensitive(hay: string, needle: string, rep: string): string {
-    if (!needle) return hay
-    let out = ''
-    let i = 0
-    const h = hay.toLowerCase()
-    const n = needle.toLowerCase()
-    while (i < hay.length) {
-      const f = h.indexOf(n, i)
-      if (f === -1) { out += hay.slice(i); break }
-      out += hay.slice(i, f) + rep
-      i = f + n.length
-    }
-    return out
-  }
-
-  // ---- selection word count ----
-  function onSelect() {
-    const ta = taRef.current
-    if (!ta) return
-    const sel = text.slice(ta.selectionStart, ta.selectionEnd)
-    setSelWords(countWords(sel))
-  }
-
+  // ---------- keyboard ----------
   function onKeyDown(e: React.KeyboardEvent) {
     const mod = e.ctrlKey || e.metaKey
-    if (!mod) return
     const k = e.key.toLowerCase()
-    if (k === 's') { e.preventDefault(); doSaveVersion() }
-    else if (k === 'b') { e.preventDefault(); wrapSelection('**') }
-    else if (k === 'i') { e.preventDefault(); wrapSelection('*') }
-    else if (k === 'u') { e.preventDefault(); wrapSelection('<u>', '</u>') }
+    if (e.key === 'Tab') {
+      const inList = !!(window.getSelection()?.anchorNode as HTMLElement | null)?.parentElement?.closest('li')
+      if (inList) { e.preventDefault(); document.execCommand(e.shiftKey ? 'outdent' : 'indent'); onInput() }
+      return
+    }
+    if (!mod) return
+    if (e.key === 'Enter') { e.preventDefault(); insertPageBreak(); return }
+    if (k === 's' && !e.shiftKey) { e.preventDefault(); doSaveVersion() }
+    else if (k === 'b') { e.preventDefault(); fmt('bold') }
+    else if (k === 'i') { e.preventDefault(); fmt('italic') }
+    else if (k === 'u' && !e.shiftKey) { e.preventDefault(); fmt('underline') }
+    else if (k === '=' ) { e.preventDefault(); fmt(e.shiftKey ? 'superscript' : 'subscript') }
     else if (k === 'k') { e.preventDefault(); insertLink() }
     else if (k === 'f') { e.preventDefault(); openFind(false) }
     else if (k === 'h') { e.preventDefault(); openFind(true) }
+    else if (k === 'l') { e.preventDefault(); doAlign('left') }
+    else if (k === 'e') { e.preventDefault(); doAlign('center') }
+    else if (k === 'r' && !e.shiftKey) { e.preventDefault(); doAlign('right') }
+    else if (k === 'j') { e.preventDefault(); doAlign('justify') }
     else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo() }
     else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo() }
   }
 
-  function changeFontSize(v: number) {
-    setFontSize(v)
-    localStorage.setItem('eljohn-font-size', String(v))
+  // ---------- insert ----------
+  function insertLink() {
+    const sel = window.getSelection()
+    const label = sel && !sel.isCollapsed ? sel.toString() : 'link text'
+    setModal({
+      title: 'Insert link', label: 'URL', value: 'https://',
+      onOk: url => {
+        setModal(null)
+        if (!url.trim()) return
+        insertHtmlAtCaret(editRef.current!, `<a href="${escapeHtml(url.trim())}">${escapeHtml(label)}</a>`)
+        onInput()
+      },
+    })
   }
 
-  // ---- versions ----
+  function insertFootnote() {
+    setModal({
+      title: 'Insert footnote', label: 'Footnote text', value: '',
+      onOk: t => {
+        setModal(null)
+        if (!t.trim()) return
+        insertHtmlAtCaret(editRef.current!, `<sup class="fn" data-fn="${escapeHtml(t.trim())}">[0]</sup>`)
+        const root = editRef.current
+        if (root) renumberFootnotes(root)
+        onInput()
+      },
+    })
+  }
+
+  function insertCaption(kind: 'figure' | 'table') {
+    const root = editRef.current
+    const n = root ? root.querySelectorAll(`.caption[data-kind="${kind}"]`).length + 1 : 1
+    setModal({
+      title: 'Insert caption', label: kind === 'figure' ? 'Figure description' : 'Table description', value: '',
+      onOk: t => {
+        setModal(null)
+        if (!t.trim()) return
+        const word = kind === 'figure' ? 'Figure' : 'Table'
+        insertHtmlAtCaret(editRef.current!, `<div class="caption" data-kind="${kind}">${word} ${n}: ${escapeHtml(t.trim())}</div><p><br></p>`)
+        onInput()
+      },
+    })
+  }
+
+  function insertTable(rows: number, cols: number) {
+    insertHtmlAtCaret(editRef.current!, makeTable(rows, cols))
+    onInput()
+  }
+
+  function insertPageBreak() {
+    insertHtmlAtCaret(editRef.current!, '<div class="pagebreak"></div><p><br></p>')
+    onInput()
+  }
+
+  function tableOp(op: 'addRow' | 'addCol' | 'delRow' | 'delCol') {
+    const sel = window.getSelection()
+    const cell = (sel?.anchorNode as HTMLElement | null)?.parentElement?.closest('td,th') as HTMLElement | null
+    const tr = cell?.closest('tr') as HTMLTableRowElement | null
+    const table = tr?.closest('table') as HTMLTableElement | null
+    if (!cell || !tr || !table) { alert('Click inside a table cell first.'); return }
+    if (op === 'addRow') {
+      const clone = tr.cloneNode(true) as HTMLTableRowElement
+      clone.querySelectorAll('td,th').forEach(c => { c.innerHTML = '<br>' })
+      tr.after(clone)
+    } else if (op === 'addCol') {
+      table.querySelectorAll('tr').forEach(r => {
+        const c = document.createElement(cell.tagName)
+        c.setAttribute('style', 'border:1px solid #999; padding:4px 8px')
+        c.innerHTML = '<br>'
+        r.appendChild(c)
+      })
+    } else if (op === 'delRow') {
+      if (table.rows.length <= 1) { table.remove() } else { tr.remove() }
+    } else {
+      const idx = (cell as HTMLTableCellElement).cellIndex
+      if (Array.from(table.rows[0].cells).length <= 1) table.remove()
+      else table.querySelectorAll('tr').forEach(r => { if (r.cells[idx]) r.cells[idx].remove() })
+    }
+    onInput()
+  }
+
+  function insertOrUpdateToc() {
+    const root = editRef.current
+    if (!root) return
+    const tocHtml = buildTocHtml(root)
+    const existing = root.querySelector('.toc')
+    if (existing) existing.outerHTML = tocHtml
+    else insertHtmlAtCaret(root, tocHtml)
+    onInput()
+  }
+
+  // ---------- versions ----------
   async function doSaveVersion() {
     flushSave()
     await api.createVersion(project.id, chapter.id, chapter.title + ' — manual save')
@@ -450,17 +579,22 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     await api.restoreVersion(project.id, v.id)
     setVersions(await api.listVersions(project.id, chapter.id))
     const fresh = (await api.openProject(project.id)).chapters.find((c: Chapter) => c.id === chapter.id)
-    if (fresh) setText(fresh.content_md)
+    if (fresh) {
+      const loaded = mdToEditableHtml(fresh.content_md, glossary.map(g => g.term))
+      prevChapterRef.current = { id: chapter.id, content: fresh.content_md }
+      setEditorHtml(loaded)
+      setHtml(loaded)
+    }
     onChanged()
   }
 
-  // ---- comments & tracked changes on selection ----
-  function getSelection(): { text: string; start: number; end: number } | null {
-    const ta = taRef.current
-    if (!ta) return null
-    const s = ta.selectionStart, e = ta.selectionEnd
-    if (s === e) return null
-    return { text: text.slice(s, e), start: s, end: e }
+  // ---------- comments & tracked changes ----------
+  function getSelection(): { text: string } | null {
+    const sel = window.getSelection()
+    if (!sel || sel.isCollapsed) return null
+    const root = editRef.current
+    if (!root || !root.contains(sel.anchorNode)) return null
+    return { text: sel.toString() }
   }
 
   async function addComment() {
@@ -468,8 +602,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     const anchor = sel ? sel.text : ''
     setModal({
       title: anchor ? 'Comment on: "' + anchor.slice(0, 50) + (anchor.length > 50 ? '...' : '') + '"' : 'Add comment',
-      label: 'Comment',
-      value: '',
+      label: 'Comment', value: '',
       onOk: async t => {
         setModal(null)
         if (!t.trim()) return
@@ -496,10 +629,22 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   }
 
   async function acceptTracked(t: TrackedChange) {
-    await api.setTrackedStatus(project.id, t.id, 'accepted', true)
+    // apply to the live document via find & replace
+    const root = editRef.current
+    if (root && t.old_text) {
+      const liveMap = buildOffsetMap(root)
+      let idx = liveMap.text.indexOf(t.old_text)
+      if (idx >= 0) {
+        const r = rangeForOffset(root, liveMap, idx, idx + t.old_text.length)
+        if (r) {
+          r.deleteContents()
+          r.insertNode(document.createTextNode(t.new_text))
+          onInput()
+        }
+      }
+    }
+    await api.setTrackedStatus(project.id, t.id, 'accepted', false)
     await loadMetaData(chapter.id)
-    const fresh = (await api.openProject(project.id)).chapters.find((c: Chapter) => c.id === chapter.id)
-    if (fresh) setText(fresh.content_md)
     await loadVersions(chapter.id)
     onChanged()
   }
@@ -509,55 +654,41 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     await loadMetaData(chapter.id)
   }
 
-  // ---- AI (opt-in, suggestions only) ----
+  // ---------- AI & proof (unchanged behavior) ----------
   async function askAi() {
     setAiMessage('Checking local AI...')
     const conn = await checkConnection()
     if (!conn.connected) { setAiMessage('Local AI not connected'); setAiSuggestions([]); return }
-    const r = await suggestImprovements(text)
+    const r = await suggestImprovements(htmlToText(latestHtml.current))
     setAiSuggestions(r.suggestions)
     setAiMessage(r.message || (r.suggestions.length ? '' : 'No suggestions.'))
   }
 
   function acceptAiSuggestion(s: Suggestion) {
-    // Applied as a tracked suggestion note — human review stays in control
     setAiSuggestions(list => list.map(x => x === s ? { ...x, accepted: true } : x))
   }
 
-  // ---- proof check (offline rules) ----
   function runProofCheck() {
-    setProofIssues(proofCheck(text))
+    setProofIssues(proofCheck(htmlToText(latestHtml.current)))
   }
 
-  // ---- derived ----
-  const words = countWords(text)
+  // ---------- page settings ----------
+  async function savePageSettings(next: PageSettings) {
+    setSettings(next)
+    setFontFamily(next.defaultFont)
+    setFontSize(next.defaultSize)
+    await api.updateProject(project.id, { page_settings: JSON.stringify(next) } as any)
+    onChanged()
+  }
+
+  // ---------- derived ----------
+  const words = useMemo(() => countHtmlWords(html), [html])
   const goal = project.word_goal || 50000
   const pct = Math.min(100, Math.round((words / goal) * 100))
-  const previewHtml = useMemo(() => mdToHtml(text, glossary.map(g => g.term)), [text, glossary])
   const statusLabel = saveState === 'saving' ? 'Saving...' : saveState === 'dirty' ? 'Unsaved changes' : savedAt ? 'Saved • ' + savedAt : 'Saved'
   const canUndo = historyTick >= 0 && pastRef.current.length > 0
   const canRedo = futureRef.current.length > 0
-
-  // find-highlight mirror segments
-  const mirrorSegments = useMemo(() => {
-    if (!findOpen || !findText || matches.length === 0) return null
-    const segs: { text: string; mark: boolean }[] = []
-    let cur = 0
-    for (const m of matches) {
-      if (m > cur) segs.push({ text: text.slice(cur, m), mark: false })
-      segs.push({ text: text.slice(m, m + findText.length), mark: true })
-      cur = m + findText.length
-    }
-    if (cur < text.length) segs.push({ text: text.slice(cur), mark: false })
-    return segs
-  }, [findOpen, findText, matches, text])
-
-  function syncMirrorScroll() {
-    if (mirrorRef.current && taRef.current) {
-      mirrorRef.current.scrollTop = taRef.current.scrollTop
-      mirrorRef.current.scrollLeft = taRef.current.scrollLeft
-    }
-  }
+  const plainForDiff = useMemo(() => htmlToText(html), [html, diffFor])
 
   return (
     <div className="editor-wrap">
@@ -570,6 +701,14 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
           onOk={v => modal.onOk(v.text)}
         />
       )}
+      {showPageSetup && (
+        <PageSetupModal settings={settings} onCancel={() => setShowPageSetup(false)} onOk={s => { setShowPageSetup(false); savePageSettings(s) }} />
+      )}
+      {showPrintPreview && (
+        <PrintPreview projectId={project.id} html={html} settings={settings} chapterTitle={chapter.title} projectTitle={project.title} subtitle={project.subtitle || ''} author={project.author || ''}
+          onClose={() => setShowPrintPreview(false)} />
+      )}
+
       <div className="topbar">
         <span className="chapter-title">{chapter.title}</span>
         <select value={chapter.status} onChange={e => api.updateChapter(project.id, chapter.id, { status: e.target.value }).then(onChanged)}>
@@ -580,56 +719,148 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
           {words.toLocaleString()} words{selWords > 0 ? ` • ${selWords.toLocaleString()} selected` : ''} • project {projectWords.toLocaleString()}
         </span>
         <div className="progress tiny"><div className="progress-fill" style={{ width: pct + '%' }} /></div>
-        <select value={fontSize} onChange={e => changeFontSize(parseInt(e.target.value, 10))} title="Editor font size">
-          {FONT_SIZES.map(s => <option key={s} value={s}>{s}px</option>)}
+        <select value={view} onChange={e => setView(e.target.value as any)} title="View mode">
+          <option value="draft">Draft view</option>
+          <option value="pages">Print layout</option>
         </select>
-        <button className="mini" onClick={() => setShowPreview(!showPreview)}>{showPreview ? 'Edit' : 'Preview'}</button>
+        <select value={zoom} onChange={e => setZoom(parseFloat(e.target.value))} title="Zoom">
+          {[0.8, 1, 1.25, 1.5].map(z => <option key={z} value={z}>{Math.round(z * 100)}%</option>)}
+        </select>
+        <button className="mini" onClick={() => setShowPageSetup(true)} title="Page size, margins, orientation, columns, headers">Page Setup</button>
+        <button className="mini" onClick={() => setShowPrintPreview(true)} title="Preview pages as exported">Print Preview</button>
         <button className="mini" onClick={onToggleFocus} title="Focus mode">{focusMode ? 'Show sidebar' : 'Focus'}</button>
       </div>
 
       <div className="toolbar">
-        <button className="mini" onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)">↩ Undo</button>
-        <button className="mini" onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Y)">↪ Redo</button>
-        <span className="sep" />
-        <button className="mini" onClick={doCut} title="Cut (Ctrl+X)">Cut</button>
-        <button className="mini" onClick={doCopy} title="Copy (Ctrl+C)">Copy</button>
-        <button className="mini" onClick={doPaste} title="Paste (Ctrl+V)">Paste</button>
-        <button className="mini" onClick={doPastePlain} title="Paste as plain text (Ctrl+Shift+V)">Paste Text</button>
-        <span className="sep" />
-        <button className="mini" onClick={() => wrapSelection('**')} title="Bold (Ctrl+B)"><b>B</b></button>
-        <button className="mini" onClick={() => wrapSelection('*')} title="Italic (Ctrl+I)"><i>I</i></button>
-        <button className="mini" onClick={() => wrapSelection('<u>', '</u>')} title="Underline (Ctrl+U)"><u>U</u></button>
-        <button className="mini" onClick={() => wrapSelection('~~')} title="Strikethrough"><s>S</s></button>
-        <button className="mini" onClick={() => linePrefix('# ')}>H1</button>
-        <button className="mini" onClick={() => linePrefix('## ')}>H2</button>
-        <button className="mini" onClick={() => linePrefix('### ')}>H3</button>
-        <button className="mini" onClick={() => linePrefix('> ')}>Quote</button>
-        <button className="mini" onClick={() => linePrefix('- ')}>List</button>
-        <button className="mini" onClick={numberedList} title="Numbered list">1.</button>
-        <button className="mini" onClick={insertLink} title="Link (Ctrl+K)">Link</button>
-        <span className="sep" />
-        <button className="mini" onClick={() => alignSelection('left')} title="Align left">⇤</button>
-        <button className="mini" onClick={() => alignSelection('center')} title="Align center">↔</button>
-        <button className="mini" onClick={() => alignSelection('right')} title="Align right">⇥</button>
-        <button className="mini" onClick={clearFormatting} title="Clear formatting">Clear</button>
-        <span className="sep" />
-        <button className="mini" onClick={() => openFind(false)} title="Find (Ctrl+F)">Find</button>
-        <button className="mini" onClick={() => openFind(true)} title="Find & Replace (Ctrl+H)">Replace</button>
-        <span className="sep" />
-        <button className="mini" onClick={doSaveVersion} title="Ctrl+S">Save Version</button>
-        <button className="mini" onClick={() => setShowVersions(!showVersions)}>Versions ({versions.length})</button>
-        <button className="mini" onClick={addComment}>Comment</button>
-        <button className="mini" onClick={suggestEdit}>Suggest Edit</button>
-        <button className="mini" onClick={runProofCheck}>Proof Check</button>
-        <button className="mini" onClick={askAi} title="Local AI only — off by default">AI Ideas</button>
+        <span className="tb-group" title="Undo / Redo">
+          <button className="mini" onClick={undo} disabled={!canUndo} title="Undo (Ctrl+Z)">↩</button>
+          <button className="mini" onClick={redo} disabled={!canRedo} title="Redo (Ctrl+Y)">↪</button>
+        </span>
+        <span className="tb-group" title="Clipboard">
+          <button className="mini" onClick={doCut} title="Cut (Ctrl+X)">Cut</button>
+          <button className="mini" onClick={doCopy} title="Copy (Ctrl+C)">Copy</button>
+          <button className="mini" onClick={doPaste} title="Paste with formatting (Ctrl+V)">Paste</button>
+          <button className="mini" onClick={doPastePlain} title="Paste as plain text (Ctrl+Shift+V)">Paste Text</button>
+        </span>
+        <span className="tb-group tb-font" title="Font">
+          <select value={fontFamily} onChange={e => doFontFamily(e.target.value)} title="Font family">
+            {FONT_FAMILIES.map(f => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+          </select>
+          <select value={fontSize} onChange={e => doFontSize(parseInt(e.target.value, 10))} title="Font size">
+            {!FONT_SIZES.includes(fontSize) && <option value={fontSize}>{fontSize}</option>}
+            {FONT_SIZES.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <input
+            type="number" min={4} max={200} value={fontSize} style={{ width: 52 }}
+            title="Type a font size (4-200)"
+            onChange={e => { const v = parseInt(e.target.value, 10); if (v >= 4 && v <= 200) doFontSize(v) }}
+          />
+          <button className="mini" onClick={() => fmt('bold')} title="Bold (Ctrl+B)"><b>B</b></button>
+          <button className="mini" onClick={() => fmt('italic')} title="Italic (Ctrl+I)"><i>I</i></button>
+          <button className="mini" onClick={() => fmt('underline')} title="Underline (Ctrl+U)"><u>U</u></button>
+          <button className="mini" onClick={() => fmt('strikeThrough')} title="Strikethrough"><s>S</s></button>
+          <button className="mini" onClick={() => fmt('superscript')} title="Superscript (Ctrl+Shift+=)">x²</button>
+          <button className="mini" onClick={() => fmt('subscript')} title="Subscript (Ctrl+=)">x₂</button>
+          <span className="color-wrap">
+            <button className="mini color-btn" onClick={() => setColorMenu(colorMenu === 'font' ? null : 'font')} title="Font color">
+              <span className="color-chip" style={{ borderBottom: '3px solid #c00000' }}>A</span>
+            </button>
+            {colorMenu === 'font' && (
+              <ColorMenu colors={FONT_COLORS} recents={recentColors} onPick={doForeColor} onClose={() => setColorMenu(null)} allowNone={false} />
+            )}
+          </span>
+          <span className="color-wrap">
+            <button className="mini color-btn" onClick={() => setColorMenu(colorMenu === 'hilite' ? null : 'hilite')} title="Highlight color">
+              <span className="color-chip" style={{ background: '#ffff00' }}>ab</span>
+            </button>
+            {colorMenu === 'hilite' && (
+              <ColorMenu colors={HILITE_COLORS} recents={recentColors} onPick={doHiliteColor} onClose={() => setColorMenu(null)} allowNone={true} />
+            )}
+          </span>
+          <button className="mini" onClick={() => { editRef.current?.focus(); clearAllFormatting(editRef.current!); onInput() }} title="Clear all formatting">Clear</button>
+        </span>
+        <span className="tb-group tb-para" title="Paragraph">
+          <button className="mini" onClick={() => doAlign('left')} title="Align left (Ctrl+L)">⇤</button>
+          <button className="mini" onClick={() => doAlign('center')} title="Center (Ctrl+E)">↔</button>
+          <button className="mini" onClick={() => doAlign('right')} title="Align right (Ctrl+R)">⇥</button>
+          <button className="mini" onClick={() => doAlign('justify')} title="Justify (Ctrl+J)">≡</button>
+          <select defaultValue="" title="Line spacing" onChange={e => { if (e.target.value) { editRef.current?.focus(); setLineSpacing(selectedBlocks(editRef.current!), e.target.value); onInput(); e.currentTarget.value = '' } }}>
+            <option value="" disabled>Spacing</option>
+            {['1', '1.15', '1.5', '2'].map(v => <option key={v} value={v}>{v}</option>)}
+          </select>
+          <select defaultValue="" title="Paragraph spacing before/after" onChange={e => {
+            const v = e.target.value
+            if (!v) return
+            editRef.current?.focus()
+            const [b, a] = v.split('/')
+            setParagraphSpacing(selectedBlocks(editRef.current!), b ? b + 'pt' : '', a ? a + 'pt' : '')
+            onInput(); e.currentTarget.value = ''
+          }}>
+            <option value="" disabled>Para space</option>
+            <option value="0/0">0 / 0 pt</option>
+            <option value="6/6">6 / 6 pt</option>
+            <option value="12/12">12 / 12 pt</option>
+            <option value="0/6">0 / 6 pt</option>
+            <option value="12/0">12 / 0 pt</option>
+          </select>
+          <button className="mini" onClick={() => { editRef.current?.focus(); changeIndent(selectedBlocks(editRef.current!), 1); onInput() }} title="Increase indent">⇥|</button>
+          <button className="mini" onClick={() => { editRef.current?.focus(); changeIndent(selectedBlocks(editRef.current!), -1); onInput() }} title="Decrease indent">|⇤</button>
+          <button className="mini" onClick={() => { editRef.current?.focus(); setFirstLineIndent(selectedBlocks(editRef.current!), true); onInput() }} title="First-line indent">F⇥</button>
+        </span>
+        <span className="tb-group tb-styles" title="Styles">
+          <select value={styleName} onChange={e => doBlockStyle(e.target.value)} title="Paragraph styles">
+            {STYLE_LABELS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+          <button className="mini" onClick={() => fmt('insertUnorderedList')} title="Bulleted list">•≡</button>
+          <button className="mini" onClick={() => fmt('insertOrderedList')} title="Numbered list (Tab/Shift+Tab inside a list changes level)">1≡</button>
+          <button className="mini" onClick={() => doBlockStyle('quote')} title="Quote block">❝</button>
+          <button className="mini" onClick={() => doBlockStyle('code')} title="Code block">{'</>'}</button>
+        </span>
+        <span className="tb-group tb-insert" title="Insert">
+          <button className="mini" onClick={insertLink} title="Link (Ctrl+K)">Link</button>
+          <button className="mini" onClick={() => { editRef.current?.focus(); document.execCommand('insertHorizontalRule'); onInput() }} title="Horizontal line">—</button>
+          <button className="mini" onClick={insertPageBreak} title="Page break (Ctrl+Enter)">P⇥</button>
+          <select defaultValue="" title="Insert table" onChange={e => { const v = e.target.value; if (v) { insertTable(parseInt(v[0]), parseInt(v[2])); e.currentTarget.value = '' } }}>
+            <option value="" disabled>Table</option>
+            <option value="2x2">2×2</option>
+            <option value="3x3">3×3</option>
+            <option value="4x4">4×4</option>
+          </select>
+          <button className="mini" onClick={() => tableOp('addRow')} title="Add table row">+row</button>
+          <button className="mini" onClick={() => tableOp('addCol')} title="Add table column">+col</button>
+          <button className="mini" onClick={() => tableOp('delRow')} title="Delete table row">−row</button>
+          <button className="mini" onClick={() => tableOp('delCol')} title="Delete table column">−col</button>
+          <button className="mini" onClick={insertFootnote} title="Insert footnote">Fn</button>
+          <button className="mini" onClick={() => insertCaption('figure')} title="Insert figure caption">CapF</button>
+          <button className="mini" onClick={() => insertCaption('table')} title="Insert table caption">CapT</button>
+          <button className="mini" onClick={insertOrUpdateToc} title="Insert / update table of contents from headings">TOC</button>
+          <select defaultValue="" title="Image placeholder" onChange={e => {
+            if (!e.target.value) return
+            insertHtmlAtCaret(editRef.current!, `<div class="img-ph">[Image: ${escapeHtml(e.target.value)}]</div><p><br></p>`)
+            onInput(); e.currentTarget.value = ''
+          }}>
+            <option value="" disabled>Image</option>
+            <option value="placeholder">Placeholder...</option>
+          </select>
+        </span>
+        <span className="tb-group" title="Tools">
+          <button className="mini" onClick={() => openFind(false)} title="Find (Ctrl+F)">Find</button>
+          <button className="mini" onClick={() => openFind(true)} title="Find & Replace (Ctrl+H)">Replace</button>
+          <button className="mini" onClick={doSaveVersion} title="Save version (Ctrl+S)">Save Version</button>
+          <button className="mini" onClick={() => setShowVersions(!showVersions)}>Versions ({versions.length})</button>
+          <button className="mini" onClick={addComment}>Comment</button>
+          <button className="mini" onClick={suggestEdit}>Suggest Edit</button>
+          <button className="mini" onClick={runProofCheck}>Proof Check</button>
+          <button className="mini" onClick={askAi} title="Local AI only — off by default">AI Ideas</button>
+          <button className={'mini' + (showMarks ? ' active' : '')} onClick={() => setShowMarks(!showMarks)} title="Show formatting marks (¶)">¶</button>
+          <button className="mini" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} title="Editor theme">{theme === 'dark' ? '☀' : '☾'}</button>
+        </span>
       </div>
 
       {findOpen && (
         <div className="find-bar">
           <input
-            id="find-input"
-            type="text"
-            value={findText}
+            id="find-input" type="text" value={findText}
             onChange={e => { setFindText(e.target.value); setFindIdx(0) }}
             onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); focusMatch(findIdx + (e.shiftKey ? -1 : 1)) } if (e.key === 'Escape') closeFind() }}
             placeholder="Find..."
@@ -640,13 +871,8 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
           <label className="muted"><input type="checkbox" checked={caseSensitive} onChange={e => { setCaseSensitive(e.target.checked); setFindIdx(0) }} /> Aa</label>
           {showReplace && (
             <>
-              <input
-                type="text"
-                value={replaceText}
-                onChange={e => setReplaceText(e.target.value)}
-                placeholder="Replace with..."
-                onKeyDown={e => { if (e.key === 'Escape') closeFind() }}
-              />
+              <input type="text" value={replaceText} onChange={e => setReplaceText(e.target.value)} placeholder="Replace with..."
+                onKeyDown={e => { if (e.key === 'Escape') closeFind() }} />
               <button className="mini" onClick={replaceCurrent} disabled={matches.length === 0}>Replace</button>
               <button className="mini" onClick={replaceAll} disabled={matches.length === 0}>Replace All</button>
             </>
@@ -658,7 +884,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
       {suggestion && (
         <div className="autocomplete" style={{ left: suggestion.x, top: suggestion.y }}>
           Glossary: <b>{suggestion.term}</b>
-          <button className="mini" onClick={acceptSuggestion}>Tab → insert</button>
+          <button className="mini" onClick={acceptSuggestion}>Insert</button>
           <button className="mini" onClick={() => setSuggestion(null)}>✕</button>
         </div>
       )}
@@ -678,7 +904,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
           {diffFor && (
             <div className="diff">
               <div className="row-between"><b>Diff: {diffFor.label}</b><button className="mini" onClick={() => setDiffFor(null)}>close</button></div>
-              {diffLines(diffFor.content_md, text).map((l, i) => (
+              {diffLines(htmlToText(diffFor.content_md), plainForDiff).map((l, i) => (
                 <div key={i} className={'diff-line ' + l.type}>
                   <span className="diff-mark">{l.type === 'add' ? '+' : l.type === 'del' ? '−' : ' '}</span>
                   {l.text || ' '}
@@ -750,31 +976,200 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
         </div>
       )}
 
-      {showPreview ? (
-        <div className="preview" dangerouslySetInnerHTML={{ __html: previewHtml }} />
-      ) : (
-        <div className="editor-stack" style={{ fontSize: fontSize + 'px' }}>
-          {mirrorSegments && (
-            <div ref={mirrorRef} className="editor-mirror" aria-hidden="true" style={{ fontSize: fontSize + 'px' }}>
-              {mirrorSegments.map((seg, i) => seg.mark ? <mark key={i}>{seg.text}</mark> : <span key={i}>{seg.text}</span>)}
-              {'\n'}
-            </div>
-          )}
-          <textarea
-            ref={taRef}
-            className={'editor' + (mirrorSegments ? ' transparent-for-find' : '')}
-            value={text}
-            onChange={e => onTextChange(e.target.value)}
-            onKeyDown={onKeyDown}
-            onSelect={onSelect}
-            onScroll={syncMirrorScroll}
-            onBlur={flushSave}
-            placeholder="Write here... Markdown supported. Autosaves every 3 seconds."
-            spellCheck={true}
-            style={{ fontSize: fontSize + 'px' }}
-          />
+      {view === 'pages' && (
+        <div className="pages-note">Print layout is a read-only preview of pages, headers and page numbers. Switch back to Draft view to edit.</div>
+      )}
+      <div className={'editor-stack theme-' + theme} style={{ zoom, display: view === 'pages' ? 'none' : undefined }}>
+        <div
+          ref={editRef}
+          className={'rich-editor' + (showMarks ? ' show-marks' : '')}
+          contentEditable
+          suppressContentEditableWarning
+          onInput={onInput}
+          onKeyDown={onKeyDown}
+          onPaste={onPaste}
+          onBlur={flushSave}
+          data-placeholder="Write here..."
+        />
+      </div>
+      {view === 'pages' && <PaginatedEditorView html={html} settings={settings} zoom={zoom} onSettingsChange={savePageSettings} />}
+    </div>
+  )
+}
+
+function ColorMenu(props: { colors: string[]; recents: string[]; onPick: (c: string) => void; onClose: () => void; allowNone: boolean }) {
+  const [hex, setHex] = useState('')
+  const valid = /^#[0-9a-fA-F]{6}$/.test(hex)
+  return (
+    <div className="color-menu" onMouseLeave={props.onClose}>
+      <div className="color-grid">
+        {props.colors.map(c => (
+          <button key={c} className="color-swatch" style={{ background: c }} title={c} onClick={() => props.onPick(c)} />
+        ))}
+        {props.allowNone && <button className="color-swatch none" title="No highlight" onClick={() => props.onPick('')}>✕</button>}
+      </div>
+      {props.recents.length > 0 && (
+        <div className="color-grid recents">
+          {props.recents.map(c => <button key={c} className="color-swatch" style={{ background: c }} title={'recent ' + c} onClick={() => props.onPick(c)} />)}
         </div>
       )}
+      <div className="color-hex">
+        <input value={hex} onChange={e => setHex(e.target.value)} placeholder="#1a2b3c" maxLength={7} />
+        <button className="mini" disabled={!valid} onClick={() => props.onPick(hex)}>Set</button>
+      </div>
+    </div>
+  )
+}
+
+// ---------- paginated print-layout view (used by the editor and print preview) ----------
+
+export function PaginatedEditorView(props: {
+  html: string
+  settings: PageSettings
+  zoom: number
+  theme?: 'light' | 'dark'
+  showMarks?: boolean
+  fontFamily?: string
+  fontSize?: number
+  editable?: boolean
+  onSettingsChange?: (s: PageSettings) => void
+  contentRef?: (el: HTMLDivElement | null) => void
+  editorEvents?: {
+    onInput: () => void
+    onKeyDown: (e: React.KeyboardEvent) => void
+    onPaste: (e: React.ClipboardEvent) => void
+    onBlur: () => void
+  }
+}) {
+  const { html, settings, zoom } = props
+  const PX_PER_IN = 96
+  const [wIn, hIn] = pageDims(settings)
+  function pageDims(s: PageSettings): [number, number] {
+    const sizes: Record<string, [number, number]> = { A4: [8.27, 11.69], Letter: [8.5, 11], Legal: [8.5, 14], A5: [5.83, 8.27] }
+    const [w, h] = s.pageSize === 'Custom' ? [s.customW, s.customH] : sizes[s.pageSize]
+    return s.orientation === 'landscape' ? [Math.max(w, h), Math.min(w, h)] : [Math.min(w, h), Math.max(w, h)]
+  }
+
+  // ---- pagination: measure blocks, fill pages ----
+  const pages = useMemo(() => paginate(html, settings), [html, settings, zoom])
+  function paginate(h: string, s: PageSettings): string[][] {
+    const contentW = (wIn - s.margins.left - s.margins.right) * PX_PER_IN
+    const contentH = (hIn - s.margins.top - s.margins.bottom) * PX_PER_IN
+    const colW = s.columns > 1 ? (contentW - (s.columns - 1) * 24) / s.columns : contentW
+    // measure at column width
+    const measure = document.createElement('div')
+    measure.style.cssText = `position:absolute;visibility:hidden;left:-9999px;top:0;width:${colW}px;font-family:${s.defaultFont};font-size:${s.defaultSize}pt;line-height:1.5`
+    document.body.appendChild(measure)
+    const d = document.createElement('div')
+    d.innerHTML = h || '<p><br></p>'
+    // split top-level blocks
+    const blocks: string[] = []
+    for (const c of Array.from(d.children)) blocks.push((c as HTMLElement).outerHTML)
+    if (!blocks.length) blocks.push('<p><br></p>')
+    // split huge blocks (long paragraphs) by rendering and measuring? keep block-level
+    const heights = blocks.map(b => {
+      measure.innerHTML = b
+      const el = measure.firstElementChild as HTMLElement
+      return el ? el.getBoundingClientRect().height + 8 : 20
+    })
+    measure.remove()
+    const capPerCol = contentH
+    const pagesOut: string[][] = []
+    let page: string[] = []
+    let colHeights = new Array(s.columns).fill(0)
+    const flush = () => { if (page.length) { pagesOut.push(page); page = []; colHeights = new Array(s.columns).fill(0) } }
+    let col = 0
+    blocks.forEach((b, i) => {
+      const isBreak = /class="pagebreak"/.test(b)
+      if (isBreak) { // close current page after this marker
+        page.push(b)
+        flush()
+        return
+      }
+      const hpx = heights[i]
+      if (colHeights[col] + hpx > capPerCol && col < s.columns - 1) col++
+      if (colHeights[col] + hpx > capPerCol) { flush(); col = 0 }
+      page.push(b)
+      colHeights[col] += hpx
+    })
+    flush()
+    return pagesOut.length ? pagesOut : [['<p><br></p>']]
+  }
+
+  const bgColor = settings.pageColor === 'cream' ? '#fdf6e3' : settings.pageColor === 'lightgrey' ? '#e8e8e8' : '#ffffff'
+  const pageNumPos = settings.pageNumber
+
+  function pageHeaderFooter(pageNum: number): { header: string; footer: string; num: string } {
+    const isFirst = pageNum === 1 && settings.differentFirstPage
+    const header = isFirst ? '' : settings.headerText
+    const footer = isFirst ? '' : settings.footerText
+    let num = ''
+    if (!isFirst && pageNumPos !== 'none') num = String(pageNum)
+    return { header, footer, num }
+  }
+
+  return (
+    <div className="pages-view theme-light" style={{ zoom }}>
+      {wIn > 0 && <Ruler widthIn={wIn} settings={settings} onSettingsChange={props.onSettingsChange} />}
+      <div className="pages-scroll">
+        {pages.map((blocks, pi) => {
+          const { header, footer, num } = pageHeaderFooter(pi + 1)
+          return (
+            <div key={pi} className="paper" style={{ width: wIn * PX_PER_IN, minHeight: hIn * PX_PER_IN, background: bgColor }}>
+              {!settings.differentFirstPage || pi > 0 ? (
+                <div className="paper-header" style={{ top: (settings.headerDistance) * PX_PER_IN }}>
+                  <span>{header}</span>
+                  {pageNumPos.startsWith('top') && num && <span className={pageNumPos === 'top-right' ? 'right' : ''}>{num}</span>}
+                </div>
+              ) : <div className="paper-header" />}
+              <div
+                className={'paper-content cols-' + settings.columns + (props.showMarks ? ' show-marks' : '')}
+                style={{ fontFamily: props.fontFamily || settings.defaultFont, fontSize: (props.fontSize || settings.defaultSize) + 'pt' }}
+              >
+                {blocks.map((b, bi) => <div key={bi} className="paper-block" dangerouslySetInnerHTML={{ __html: b }} />)}
+              </div>
+              <div className="paper-footer" style={{ bottom: (settings.footerDistance) * PX_PER_IN }}>
+                <span>{footer}</span>
+                {pageNumPos.startsWith('bottom') && num && <span className={pageNumPos === 'bottom-right' ? 'right' : ''}>{num}</span>}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+function Ruler(props: { widthIn: number; settings: PageSettings; onSettingsChange?: (s: PageSettings) => void }) {
+  const PX_PER_IN = 96
+  const { settings } = props
+  const w = props.widthIn * PX_PER_IN
+  const leftPx = settings.margins.left * PX_PER_IN
+  const rightPx = settings.margins.right * PX_PER_IN
+  const drag = (side: 'left' | 'right') => (e: React.PointerEvent) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startVal = side === 'left' ? settings.margins.left : settings.margins.right
+    const move = (ev: PointerEvent) => {
+      const deltaIn = (ev.clientX - startX) / PX_PER_IN * (side === 'left' ? 1 : -1)
+      const val = Math.min(3, Math.max(0.25, Math.round((startVal + deltaIn) * 4) / 4))
+      const next = { ...settings, margins: { ...settings.margins, [side]: val } }
+      // live-update without saving; save on pointerup
+      props.onSettingsChange?.(next)
+    }
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+  return (
+    <div className="ruler" style={{ width: w }}>
+      <div className="ruler-margin" style={{ width: leftPx }} onPointerDown={drag('left')} title="Drag to change left margin" />
+      <div className="ruler-body">
+        {Array.from({ length: Math.floor(props.widthIn) + 1 }).map((_, i) => (
+          <span key={i} className="ruler-tick" style={{ left: i * PX_PER_IN }}>{i}</span>
+        ))}
+      </div>
+      <div className="ruler-margin" style={{ width: rightPx }} onPointerDown={drag('right')} title="Drag to change right margin" />
     </div>
   )
 }

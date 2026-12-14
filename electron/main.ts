@@ -7,7 +7,7 @@ import {
   recordWordHistory, getTracker,
 } from './db'
 import {
-  buildDocx, buildPdf, bookToMarkdown, buildJsonDump,
+  buildDocx, buildPrintHtml, bookToMarkdown, buildJsonDump,
   createBackup, listBackups, restoreBackup, pruneBackups,
 } from './exporters'
 
@@ -164,7 +164,7 @@ ipcMain.handle('projects:open', (_e, pid: string) => {
 ipcMain.handle('projects:update', (_e, pid: string, patch: any) => {
   const d = db(pid)
   const allowed = ['title', 'author', 'subtitle', 'current_stage', 'word_goal', 'isbn', 'copyright',
-    'check_cover', 'check_title', 'check_chapters', 'check_proofed', 'daily_goal']
+    'check_cover', 'check_title', 'check_chapters', 'check_proofed', 'daily_goal', 'page_settings']
   const sets: string[] = []
   const vals: any[] = []
   for (const k of allowed) {
@@ -431,16 +431,17 @@ ipcMain.handle('search:query', (_e, pid: string, q: string) => {
   const chapters = d.prepare(`SELECT id,title,order_index FROM chapters WHERE project_id=? AND (title LIKE ? OR content_md LIKE ?) ORDER BY order_index`).all(pid, like, like)
   const research = d.prepare(`SELECT id,title,tags FROM research WHERE project_id=? AND (title LIKE ? OR content LIKE ? OR tags LIKE ?)`).all(pid, like, like, like)
   const glossary = d.prepare(`SELECT id,term FROM glossary WHERE project_id=? AND (term LIKE ? OR definition LIKE ?)`).all(pid, like, like)
-  // per-chapter match lines
+  // per-chapter match lines (tags stripped so rich HTML chapters match cleanly)
   const matches: any[] = []
   for (const c of d.prepare('SELECT id,title,content_md FROM chapters WHERE project_id=?').all(pid) as any[]) {
     if (!q) continue
-    const lower = (c.content_md || '').toLowerCase()
+    const plain = (c.content_md || '').replace(/<[^>]+>/g, ' ')
+    const lower = plain.toLowerCase()
     const ql = q.toLowerCase()
     let idx = lower.indexOf(ql)
     let n = 0
     while (idx >= 0 && n < 5) {
-      matches.push({ chapter_id: c.id, chapter: c.title, snippet: (c.content_md || '').slice(Math.max(0, idx - 40), idx + q.length + 60) })
+      matches.push({ chapter_id: c.id, chapter: c.title, snippet: plain.slice(Math.max(0, idx - 40), idx + q.length + 60) })
       idx = lower.indexOf(ql, idx + ql.length)
       n++
     }
@@ -492,9 +493,9 @@ ipcMain.handle('export:docx', async (_e, pid: string, chapterId: string | null, 
   return target
 })
 
-ipcMain.handle('export:pdf', async (_e, pid: string, saveAs: boolean) => {
+ipcMain.handle('export:pdf', async (_e, pid: string, saveAs: boolean, chapterId?: string | null) => {
   const { project } = getProject(pid)
-  const buf = await buildPdf(pid)
+  const buf = await printBookToPdf(pid, chapterId || null)
   let target: string | null = null
   if (saveAs) {
     const r = await dialog.showSaveDialog(win!, {
@@ -512,6 +513,69 @@ ipcMain.handle('export:pdf', async (_e, pid: string, saveAs: boolean) => {
   logActivity(db(pid), pid, 'PDF exported')
   return target
 })
+
+// Render the book through the Chromium print engine so the PDF matches what
+// the editor shows: real page sizes, margins, columns, colors, tables.
+async function printBookToPdf(pid: string, chapterId: string | null): Promise<Buffer> {
+  const { project } = getProject(pid)
+  let settings: any = {}
+  try { settings = JSON.parse((project as any).page_settings || '{}') } catch { /* defaults */ }
+  const sizes: Record<string, [number, number]> = { A4: [8.27, 11.69], Letter: [8.5, 11], Legal: [8.5, 14], A5: [5.83, 8.27] }
+  const [wIn, hIn] = settings.pageSize === 'Custom'
+    ? [settings.customW || 8.5, settings.customH || 11]
+    : (sizes[settings.pageSize] || sizes.A4)
+  const landscape = settings.orientation === 'landscape'
+  const pw = landscape ? Math.max(wIn, hIn) : Math.min(wIn, hIn)
+  const ph = landscape ? Math.min(wIn, hIn) : Math.max(wIn, hIn)
+  const m = { top: 1, bottom: 1, left: 1, right: 1, ...(settings.margins || {}) }
+  const numPos: string = settings.pageNumber || 'none'
+  const hasHeader = (settings.headerText || '').length > 0 || numPos.startsWith('top')
+  const hasFooter = (settings.footerText || '').length > 0 || numPos.startsWith('bottom')
+  const wantsChrome = hasHeader || hasFooter
+
+  const html = buildPrintHtml(pid, chapterId)
+  const tmp = path.join(projectDir(pid), 'exports')
+  fs.mkdirSync(tmp, { recursive: true })
+  const htmlPath = path.join(tmp, '.print.html')
+  fs.writeFileSync(htmlPath, html, 'utf8')
+
+  const printWin = new BrowserWindow({ show: false, webPreferences: { sandbox: true } })
+  try {
+    await printWin.loadFile(htmlPath)
+    const pageSize: any = { width: pw, height: ph }
+    const buf = await printWin.webContents.printToPDF({
+      pageSize: landscape ? { width: ph, height: pw } : pageSize,
+      landscape,
+      margins: { top: m.top, bottom: m.bottom, left: m.left, right: m.right },
+      printBackground: !!settings.exportBackground && settings.pageColor !== 'white',
+      preferCSSPageSize: false,
+      displayHeaderFooter: wantsChrome,
+      headerTemplate: hasHeader
+        ? `<div style="font-size:9px; width:100%; display:flex; justify-content:space-between; padding:0 0.5in; color:#888888;">
+             <span>${escapeHtmlMain(settings.headerText || '')}</span>
+             ${numPos === 'top-right' ? '<span></span>' : ''}
+             ${numPos === 'top-center' ? '<span class="pageNumber"></span>' : ''}
+             ${numPos === 'top-right' ? '<span class="pageNumber"></span>' : ''}
+           </div>`
+        : '<span></span>',
+      footerTemplate: hasFooter
+        ? `<div style="font-size:9px; width:100%; display:flex; justify-content:space-between; padding:0 0.5in; color:#888888;">
+             <span>${escapeHtmlMain(settings.footerText || '')}</span>
+             ${numPos === 'bottom-center' ? '<span style="flex:1; text-align:center" class="pageNumber"></span>' : ''}
+             ${numPos === 'bottom-right' ? '<span style="margin-left:auto" class="pageNumber"></span>' : ''}
+           </div>`
+        : '<span></span>',
+    })
+    return buf
+  } finally {
+    printWin.destroy()
+    try { fs.unlinkSync(htmlPath) } catch { /* ignore */ }
+  }
+}
+
+function escapeHtmlMain(s: string): string {
+  return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
 
 ipcMain.handle('export:markdown', (_e, pid: string, saveAs: boolean) => {
   const { project, chapters } = getProject(pid)
@@ -553,6 +617,7 @@ ipcMain.handle('shell:openPath', (_e, p: string) => shell.openPath(p))
 // ---------- clipboard ----------
 
 ipcMain.handle('clipboard:readText', () => clipboard.readText())
+ipcMain.handle('clipboard:readHTML', () => clipboard.readHTML())
 ipcMain.handle('clipboard:writeText', (_e, t: string) => { clipboard.writeText(t || ''); return true })
 
 // ---------- migration from Phase 0 localStorage ----------

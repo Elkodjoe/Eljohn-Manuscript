@@ -65,6 +65,7 @@ export const api = {
   showInFolder: (p: string) => ipc()('shell:showInFolder', p),
   openPath: (p: string) => ipc()('shell:openPath', p),
   readClipboard: () => ipc()('clipboard:readText'),
+  readClipboardHtml: () => ipc()('clipboard:readHTML'),
   writeClipboard: (t: string) => ipc()('clipboard:writeText', t),
   // migration
   migrateImport: (payload: unknown) => ipc()('migrate:import', payload),

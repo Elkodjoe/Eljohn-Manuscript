@@ -3,6 +3,7 @@ export type Project = {
   created_at: string; updated_at: string; current_stage: string; word_goal: number;
   isbn: string; copyright: string; daily_goal: number;
   check_cover: number; check_title: number; check_chapters: number; check_proofed: number;
+  page_settings?: string;
   folder?: string;
 }
 export type Chapter = {
