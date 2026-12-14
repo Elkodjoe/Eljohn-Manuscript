@@ -5,6 +5,7 @@ import { api, countWords } from '../lib/db'
 import { mdToHtml } from '../lib/markdown'
 import { diffLines } from '../lib/diff'
 import { suggestImprovements, checkConnection, proofCheck, type Suggestion } from '../lib/localAi'
+import Modal from './Modal'
 
 type Props = {
   project: Project
@@ -30,6 +31,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const [aiMessage, setAiMessage] = useState('')
   const [proofIssues, setProofIssues] = useState<string[] | null>(null)
   const [suggestion, setSuggestion] = useState<{ term: string; x: number; y: number } | null>(null)
+  const [modal, setModal] = useState<{ title: string; label: string; value: string; onOk: (text: string) => void } | null>(null)
 
   const taRef = useRef<HTMLTextAreaElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -184,19 +186,33 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   async function addComment() {
     const sel = getSelection()
     const anchor = sel ? sel.text : ''
-    const t = prompt(anchor ? 'Comment on: "' + anchor.slice(0, 50) + (anchor.length > 50 ? '...' : '') + '"' : 'Comment (select text in the editor to anchor it):')
-    if (!t) return
-    await api.addComment(project.id, chapter.id, t, anchor)
-    await loadMetaData(chapter.id)
+    setModal({
+      title: anchor ? 'Comment on: "' + anchor.slice(0, 50) + (anchor.length > 50 ? '...' : '') + '"' : 'Add comment',
+      label: 'Comment',
+      value: '',
+      onOk: async t => {
+        setModal(null)
+        if (!t.trim()) return
+        await api.addComment(project.id, chapter.id, t.trim(), anchor)
+        await loadMetaData(chapter.id)
+      },
+    })
   }
 
   async function suggestEdit() {
     const sel = getSelection()
     if (!sel) { alert('Select the text you want to replace first, then click Suggest Edit.'); return }
-    const rep = prompt('Replacement for: "' + sel.text.slice(0, 60) + (sel.text.length > 60 ? '...' : '') + '"')
-    if (rep === null || rep === sel.text) return
-    await api.addTracked(project.id, chapter.id, sel.text, rep)
-    await loadMetaData(chapter.id)
+    setModal({
+      title: 'Suggested edit',
+      label: 'Replace "' + sel.text.slice(0, 60) + (sel.text.length > 60 ? '...' : '') + '" with:',
+      value: sel.text,
+      onOk: async rep => {
+        setModal(null)
+        if (!rep.trim() || rep === sel.text) return
+        await api.addTracked(project.id, chapter.id, sel.text, rep.trim())
+        await loadMetaData(chapter.id)
+      },
+    })
   }
 
   async function acceptTracked(t: TrackedChange) {
@@ -242,6 +258,15 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
 
   return (
     <div className="editor-wrap">
+      {modal && (
+        <Modal
+          title={modal.title}
+          fields={[{ key: 'text', label: modal.label, value: modal.value }]}
+          okLabel="Save"
+          onCancel={() => setModal(null)}
+          onOk={v => modal.onOk(v.text)}
+        />
+      )}
       <div className="topbar">
         <span className="chapter-title">{chapter.title}</span>
         <select value={chapter.status} onChange={e => api.updateChapter(project.id, chapter.id, { status: e.target.value }).then(onChanged)}>

@@ -9,6 +9,7 @@ import GlossaryPanel from './components/GlossaryPanel'
 import CommentsPanel from './components/CommentsPanel'
 import PublishingPanel from './components/PublishingPanel'
 import TrackerPanel from './components/TrackerPanel'
+import Modal, { type ModalField } from './components/Modal'
 import { isEnabled, setEnabled, checkConnection, getModel, setModel } from './lib/localAi'
 
 type Tab = 'dashboard' | 'tracker' | 'search' | 'research' | 'glossary' | 'editing' | 'publishing' | 'settings'
@@ -61,6 +62,7 @@ export default function App() {
 
   const [legacy, setLegacy] = useState<any | null>(() => loadLegacy())
   const [session, setSession] = useState<{ baseline: number; start: number }>({ baseline: 0, start: Date.now() })
+  const [modal, setModal] = useState<{ title: string; fields: ModalField[]; onOk: (v: Record<string, string>) => void } | null>(null)
   const [migrating, setMigrating] = useState(false)
   const [aiOn, setAiOn] = useState(() => isEnabled())
   const [aiModels, setAiModels] = useState<string[]>([])
@@ -110,13 +112,21 @@ export default function App() {
     setProjects(await api.listProjects())
   }
 
-  async function newProject() {
-    const title = prompt('Project title?', 'Untitled Book')
-    if (!title) return
-    const author = prompt('Author name?', 'Emmanuel Kodjoe') || ''
-    const p = await api.createProject(title.trim(), author.trim(), '')
-    await refreshProjects()
-    await selectProject((p as any).project.id)
+  function newProject() {
+    setModal({
+      title: 'New Project',
+      fields: [
+        { key: 'title', label: 'Project title', value: 'Untitled Book' },
+        { key: 'author', label: 'Author name', value: 'Emmanuel Kodjoe' },
+      ],
+      onOk: async v => {
+        setModal(null)
+        if (!v.title.trim()) return
+        const p = await api.createProject(v.title.trim(), v.author.trim() || 'Emmanuel Kodjoe', '')
+        await refreshProjects()
+        await selectProject((p as any).project.id)
+      },
+    })
   }
 
   async function deleteProject(id: string) {
@@ -133,9 +143,16 @@ export default function App() {
       setChapters(await (async () => (await api.openProject(projectId)).chapters)())
       setChapterId((c as any).id)
     },
-    onRename: async (id: string, title: string) => {
-      await api.updateChapter(projectId!, id, { title })
-      refreshProject()
+    onRename: async (id: string, current: string) => {
+      setModal({
+        title: 'Rename chapter',
+        fields: [{ key: 'title', label: 'Chapter title', value: current }],
+        onOk: async v => {
+          setModal(null)
+          if (v.title.trim()) await api.updateChapter(projectId!, id, { title: v.title.trim() })
+          refreshProject()
+        },
+      })
     },
     onDelete: async (id: string) => {
       await api.deleteChapter(projectId!, id)
@@ -196,6 +213,15 @@ export default function App() {
 
   return (
     <div className="layout">
+      {modal && (
+        <Modal
+          title={modal.title}
+          fields={modal.fields}
+          okLabel="Create"
+          onCancel={() => setModal(null)}
+          onOk={v => modal.onOk(v)}
+        />
+      )}
       <Sidebar
         projects={projects}
         projectId={projectId}

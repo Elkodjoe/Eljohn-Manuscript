@@ -31,7 +31,7 @@ export default function ChapterList({ chapters, chapterId, onSelect, onAdd, onRe
           <span className="item-actions">
             <button className="mini" onClick={() => onMove(c.id, -1)} title="Move up">↑</button>
             <button className="mini" onClick={() => onMove(c.id, 1)} title="Move down">↓</button>
-            <button className="mini" onClick={() => { const t = prompt('Chapter title?', c.title); if (t && t.trim()) onRename(c.id, t.trim()) }} title="Rename">✎</button>
+            <button className="mini" onClick={() => onRename(c.id, c.title)} title="Rename">✎</button>
             <button className="mini" onClick={() => { if (confirm('Delete "' + c.title + '"? Its text is kept as a version.')) onDelete(c.id) }} title="Delete">✕</button>
           </span>
         </div>

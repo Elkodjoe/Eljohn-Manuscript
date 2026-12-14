@@ -24,6 +24,15 @@ function createWindow() {
   })
   if (process.env.VITE_DEV_SERVER_URL) win.loadURL(process.env.VITE_DEV_SERVER_URL)
   else win.loadFile(path.join(__dirname, '../dist/index.html'))
+  win.webContents.on('console-message', (_e, level, message, line, source) => {
+    console.log(`[renderer:${level}] ${message} (${source}:${line})`)
+  })
+  win.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[renderer-gone]', JSON.stringify(details))
+  })
+  win.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    console.error('[did-fail-load]', code, desc, url)
+  })
 }
 
 function db(pid: string) {
