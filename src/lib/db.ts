@@ -47,6 +47,8 @@ export const api = {
   setPublishing: (pid: string, format: string, status: string, notes: string) => ipc()('publishing:set', pid, format, status, notes),
   // activity
   listActivity: (pid: string, limit?: number) => ipc()('activity:list', pid, limit || 15),
+  // writing tracker
+  trackerGet: (pid: string) => ipc()('tracker:get', pid),
   // search
   search: (pid: string, q: string) => ipc()('search:query', pid, q),
   // backup

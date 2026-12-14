@@ -8,12 +8,14 @@ import ResearchPanel from './components/ResearchPanel'
 import GlossaryPanel from './components/GlossaryPanel'
 import CommentsPanel from './components/CommentsPanel'
 import PublishingPanel from './components/PublishingPanel'
+import TrackerPanel from './components/TrackerPanel'
 import { isEnabled, setEnabled, checkConnection, getModel, setModel } from './lib/localAi'
 
-type Tab = 'dashboard' | 'search' | 'research' | 'glossary' | 'editing' | 'publishing' | 'settings'
+type Tab = 'dashboard' | 'tracker' | 'search' | 'research' | 'glossary' | 'editing' | 'publishing' | 'settings'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'dashboard', label: 'Dashboard' },
+  { key: 'tracker', label: 'Tracker' },
   { key: 'search', label: 'Search' },
   { key: 'research', label: 'Research' },
   { key: 'glossary', label: 'Glossary' },
@@ -58,6 +60,7 @@ export default function App() {
   })
 
   const [legacy, setLegacy] = useState<any | null>(() => loadLegacy())
+  const [session, setSession] = useState<{ baseline: number; start: number }>({ baseline: 0, start: Date.now() })
   const [migrating, setMigrating] = useState(false)
   const [aiOn, setAiOn] = useState(() => isEnabled())
   const [aiModels, setAiModels] = useState<string[]>([])
@@ -99,6 +102,7 @@ export default function App() {
     const book = await api.openProject(id)
     setProject(book.project)
     setChapters(book.chapters)
+    setSession({ baseline: book.chapters.reduce((s: number, c: Chapter) => s + (c.word_count || 0), 0), start: Date.now() })
     await refreshLists()
   }
 
@@ -254,6 +258,15 @@ export default function App() {
               </div>
               <div className="dock-body">
                 {tab === 'dashboard' && <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll} />}
+                {tab === 'tracker' && (
+                  <TrackerPanel
+                    project={project}
+                    chapters={chapters}
+                    sessionWords={totalWords - session.baseline}
+                    sessionStart={session.start}
+                    onChanged={refreshAll}
+                  />
+                )}
                 {tab === 'search' && (
                   <div className="panel">
                     <h2>Search</h2>

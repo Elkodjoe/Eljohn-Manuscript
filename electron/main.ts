@@ -4,6 +4,7 @@ import fs from 'fs'
 import {
   ensureDirs, listProjects, createProject, getProject, openProjectDb, closeProjectDb, closeAllDbs,
   projectDir, uid, nowIso, countWords, logActivity, ROOT,
+  recordWordHistory, getTracker,
 } from './db'
 import {
   buildDocx, buildPdf, bookToMarkdown, buildJsonDump,
@@ -64,7 +65,7 @@ ipcMain.handle('projects:open', (_e, pid: string) => {
 ipcMain.handle('projects:update', (_e, pid: string, patch: any) => {
   const d = db(pid)
   const allowed = ['title', 'author', 'subtitle', 'current_stage', 'word_goal', 'isbn', 'copyright',
-    'check_cover', 'check_title', 'check_chapters', 'check_proofed']
+    'check_cover', 'check_title', 'check_chapters', 'check_proofed', 'daily_goal']
   const sets: string[] = []
   const vals: any[] = []
   for (const k of allowed) {
@@ -117,14 +118,14 @@ ipcMain.handle('chapters:update', (_e, pid: string, chapterId: string, patch: an
     }
     sets.push('content_md=?', 'word_count=?')
     vals.push(patch.content_md, countWords(patch.content_md))
-  }
-  for (const k of ['title', 'status']) {
+  }  for (const k of ['title', 'status']) {
     if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]) }
   }
   if (sets.length) {
     sets.push('updated_at=?'); vals.push(nowIso(), chapterId)
     d.prepare(`UPDATE chapters SET ${sets.join(', ')} WHERE id=?`).run(...vals)
     d.prepare('UPDATE projects SET updated_at=? WHERE id=?').run(nowIso(), pid)
+    if (patch.content_md !== undefined) recordWordHistory(db(pid), pid)
   }
   return d.prepare('SELECT * FROM chapters WHERE id=?').get(chapterId)
 })
@@ -181,6 +182,7 @@ ipcMain.handle('versions:restore', (_e, pid: string, versionId: string) => {
   }
   d.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
     .run(v.content_md, countWords(v.content_md), nowIso(), v.chapter_id)
+  recordWordHistory(db(pid), pid)
   logActivity(d, pid, 'Version restored')
   return d.prepare('SELECT * FROM chapters WHERE id=?').get(v.chapter_id)
 })
@@ -286,6 +288,7 @@ ipcMain.handle('tracked:setStatus', (_e, pid: string, id: string, status: string
         .run(uid(), ch.id, ch.content_md, nowIso(), 'Before accepted edit')
       d.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
         .run(updated, countWords(updated), nowIso(), ch.id)
+      recordWordHistory(db(pid), pid)
     }
   }
   d.prepare('UPDATE tracked_changes SET status=? WHERE id=?').run(status, id)
@@ -316,6 +319,10 @@ ipcMain.handle('publishing:set', (_e, pid: string, format: string, status: strin
 
 ipcMain.handle('activity:list', (_e, pid: string, limit: number) =>
   db(pid).prepare('SELECT * FROM activity WHERE project_id=? ORDER BY created_at DESC LIMIT ?').all(pid, limit || 15))
+
+// ---------- writing tracker ----------
+
+ipcMain.handle('tracker:get', (_e, pid: string) => getTracker(db(pid), pid))
 
 // ---------- search ----------
 

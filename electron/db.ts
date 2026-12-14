@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS publishing(
 CREATE TABLE IF NOT EXISTS activity(
   id TEXT PRIMARY KEY, project_id TEXT, action TEXT, created_at TEXT
 );
+CREATE TABLE IF NOT EXISTS word_history(
+  project_id TEXT, date TEXT, total_words INTEGER, written INTEGER,
+  PRIMARY KEY(project_id, date)
+);
 `
 
 const dbs = new Map<string, Database.Database>()
@@ -78,6 +82,8 @@ export function openProjectDb(id: string, title?: string): Database.Database {
   const db = new Database(path.join(dir, 'project.db'))
   db.pragma('journal_mode = WAL')
   db.exec(SCHEMA)
+  // migration for DBs created before the daily_goal column existed
+  try { db.exec('ALTER TABLE projects ADD COLUMN daily_goal INTEGER DEFAULT 1000') } catch { /* exists */ }
   dbs.set(id, db)
   return db
 }
@@ -143,4 +149,38 @@ export function getProject(id: string): any {
   if (!project) throw new Error('Project not found: ' + id)
   const chapters = db.prepare('SELECT * FROM chapters WHERE project_id=? ORDER BY order_index').all(id)
   return { project, chapters }
+}
+
+// ---------- writing tracker ----------
+
+export function projectTotalWords(db: Database.Database, pid: string): number {
+  return (db.prepare('SELECT COALESCE(SUM(word_count),0) n FROM chapters WHERE project_id=?').get(pid) as any).n
+}
+
+// Record the day's word total automatically. No manual logging.
+export function recordWordHistory(db: Database.Database, pid: string) {
+  const total = projectTotalWords(db, pid)
+  const today = new Date().toISOString().slice(0, 10)
+  const prev = db.prepare('SELECT total_words FROM word_history WHERE project_id=? AND date<? ORDER BY date DESC LIMIT 1')
+    .get(pid, today) as any
+  const baseline = prev ? prev.total_words : 0
+  const existing = db.prepare('SELECT total_words FROM word_history WHERE project_id=? AND date=?').get(pid, today) as any
+  if (existing) {
+    if (total > existing.total_words) {
+      db.prepare('UPDATE word_history SET total_words=?, written=? WHERE project_id=? AND date=?')
+        .run(total, Math.max(0, total - baseline), pid, today)
+    }
+  } else {
+    db.prepare('INSERT INTO word_history(project_id,date,total_words,written) VALUES(?,?,?,?)')
+      .run(pid, today, total, Math.max(0, total - baseline))
+  }
+}
+
+export function getTracker(db: Database.Database, pid: string) {
+  const total = projectTotalWords(db, pid)
+  const project = db.prepare('SELECT * FROM projects WHERE id=?').get(pid) as any
+  const history = db.prepare('SELECT date, total_words, written FROM word_history WHERE project_id=? ORDER BY date').all(pid)
+  const chapters = db.prepare('SELECT id,title,status,word_count,order_index FROM chapters WHERE project_id=? ORDER BY order_index').all(pid)
+  const lastSaved = (db.prepare('SELECT MAX(updated_at) m FROM chapters WHERE project_id=?').get(pid) as any).m
+  return { total, history, chapters, lastSaved, wordGoal: project?.word_goal || 50000, dailyGoal: project?.daily_goal || 1000 }
 }
