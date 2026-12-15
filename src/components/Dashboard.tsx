@@ -84,7 +84,7 @@ export default function Dashboard({ project, chapters, activity, onChanged, onJu
       <div className="row-between">
         <h2>{project.title}</h2>
         <span>
-          <button className="primary" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
+          <button className="import-btn" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
             {importBusy ? 'Importing…' : 'Import Book'}
           </button>{' '}
           <button className="mini" onClick={() => setEditing(!editing)}>{editing ? 'Cancel' : '✎ Edit details'}</button>

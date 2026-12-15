@@ -9,6 +9,9 @@ body { font-family: 'Segoe UI', system-ui, sans-serif; background: var(--bg); co
 button { background: var(--bg3); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 13px; }
 button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.import-btn { background: #2e7d32; border-color: #2e7d32; color: #fff; }
+button.import-btn:hover { background: #35853a; border-color: #35853a; }
+button.import-btn:disabled { opacity: 0.6; cursor: default; }
 button.mini { padding: 2px 7px; font-size: 12px; }
 input, textarea, select { background: var(--bg2); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-size: 14px; font-family: inherit; }
 input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); }

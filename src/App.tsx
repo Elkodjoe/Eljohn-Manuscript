@@ -284,7 +284,7 @@ export default function App() {
             <p>Create a project. Everything stays on this machine in SQLite under:</p>
             <code>{rootPath || '~/EljohnManuscript'}</code>
             <p className="muted">No cloud. No accounts. No external AI. Your words, your files, your exports.</p>
-            <button className="primary" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
+            <button className="import-btn" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
               {importBusy ? 'Importing…' : 'Import Book'}
             </button>
             <p className="muted">…or start empty:</p>
