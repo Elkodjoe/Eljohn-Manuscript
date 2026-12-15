@@ -11,6 +11,7 @@ import {
   buildDocx, buildPrintHtml, bookToMarkdown, buildJsonDump,
   createBackup, listBackups, restoreBackup, pruneBackups,
   chapterDisplayNumbers, findDuplicates, buildQaReport, validateBackup, buildTxt, buildHealthReport, restoreChapterFromBuffer,
+  readMarkdownFolder, parseImportFile, importRows,
 } from './exporters'
 import { buildEpub } from './epub'
 
@@ -189,6 +190,53 @@ ipcMain.handle('projects:delete', async (_e, pid: string) => {
 })
 
 ipcMain.handle('projects:rootPath', () => ROOT)
+
+// ---------- one-click import (Dashboard / welcome screen) ----------
+
+// Import into the given project, or create one named after the folder/file.
+// If a project had to be created and the import fails, the created project is removed —
+// a failed import never leaves an empty project behind.
+async function importIntoTarget(pid: string | null, label: string, rows: { title: string; content: string; kind?: string }[]) {
+  let createdId: string | null = null
+  let targetPid = pid
+  if (!targetPid) {
+    const title = label.replace(/\.(md|json|zip)$/i, '').trim() || 'Imported Book'
+    createdId = String((createProject(title, '', '', 50000, 'drafting') as any).project.id)
+    targetPid = createdId
+  }
+  try {
+    const res = importRows(targetPid, rows, label)
+    return { ...res, projectId: targetPid, created: !!createdId }
+  } catch (err) {
+    if (createdId) {
+      try { closeProjectDb(createdId); await shell.trashItem(projectDir(createdId)) } catch { /* best effort */ }
+    }
+    throw err
+  }
+}
+
+ipcMain.handle('import:markdownFolder', async (_e, pid: string | null) => {
+  const r = await dialog.showOpenDialog(win!, {
+    title: 'Choose the folder that contains your Markdown chapters',
+    properties: ['openDirectory'],
+  })
+  if (r.canceled || !r.filePaths[0]) return null
+  const folder = r.filePaths[0]
+  const rows = readMarkdownFolder(folder)
+  return importIntoTarget(pid, path.basename(folder), rows)
+})
+
+ipcMain.handle('import:eljohnFile', async (_e, pid: string | null) => {
+  const r = await dialog.showOpenDialog(win!, {
+    title: 'Choose an Eljohn project JSON or backup ZIP',
+    properties: ['openFile'],
+    filters: [{ name: 'Eljohn project (JSON or ZIP)', extensions: ['json', 'zip'] }],
+  })
+  if (r.canceled || !r.filePaths[0]) return null
+  const file = r.filePaths[0]
+  const rows = parseImportFile(file)
+  return importIntoTarget(pid, path.basename(file), rows)
+})
 
 // ---------- chapters ----------
 

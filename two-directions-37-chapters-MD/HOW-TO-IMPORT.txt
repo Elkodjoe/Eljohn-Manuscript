@@ -1,0 +1,7 @@
+NO CODING NEEDED
+
+1. Unzip this file - you get 37 .md files, named 01 to 37 in correct order.
+2. In Eljohn: Open TWO DIRECTIONS project -> Import -> Import Markdown Folder -> pick the unzipped folder.
+3. Done - 37 chapters appear in order.
+
+If Eljohn v0.4.2 does NOT have Import Markdown Folder, that is the bug. Tell the coding tool: 'Add one-button Import Markdown Folder, no JSON, no prompt.'

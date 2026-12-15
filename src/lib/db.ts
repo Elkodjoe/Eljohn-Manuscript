@@ -88,6 +88,9 @@ export const api = {
   migrateImport: (payload: unknown) => ipc()('migrate:import', payload),
   // import JSON into an existing project
   importIntoProject: (pid: string, payload: unknown) => ipc()('import:intoProject', pid, payload),
+  // one-click import (opens a native picker in the main process)
+  importMarkdownFolder: (pid: string | null) => ipc()('import:markdownFolder', pid),
+  importEljohnFile: (pid: string | null) => ipc()('import:eljohnFile', pid),
   // offline dictionary / thesaurus (bundled WordSet data)
   dictLookup: (word: string) => ipc()('dict:lookup', word),
   synLookup: (word: string) => ipc()('syn:lookup', word),

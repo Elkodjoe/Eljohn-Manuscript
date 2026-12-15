@@ -11,6 +11,7 @@ import PublishingPanel from './components/PublishingPanel'
 import TrackerPanel from './components/TrackerPanel'
 import QaPanel from './components/QaPanel'
 import Modal, { type ModalField } from './components/Modal'
+import { ContextMenu, type MenuItem } from './components/ContextMenu'
 import { isEnabled, setEnabled, checkConnection, getModel, setModel } from './lib/localAi'
 
 type Tab = 'dashboard' | 'tracker' | 'search' | 'research' | 'glossary' | 'editing' | 'quality' | 'publishing' | 'settings'
@@ -171,6 +172,32 @@ export default function App() {
     },
   }
 
+  // ---- one-click import from the welcome screen (no project open yet) ----
+  const [importMenu, setImportMenu] = useState<{ x: number; y: number } | null>(null)
+  const [importBusy, setImportBusy] = useState(false)
+  async function runWelcomeImport(kind: 'md' | 'file') {
+    setImportBusy(true)
+    try {
+      const r = kind === 'md'
+        ? await api.importMarkdownFolder(null)
+        : await api.importEljohnFile(null)
+      if (r) {
+        await refreshProjects()
+        await selectProject(r.projectId)
+        alert(`Imported ${r.count} chapters, ${Number(r.words).toLocaleString()} words.`)
+      }
+    } catch (err: any) {
+      alert(err?.message || String(err))
+    } finally {
+      setImportBusy(false)
+    }
+  }
+  const welcomeImportItems: MenuItem[] = [
+    { header: true, label: 'Import Book' },
+    { label: 'Folder of Markdown (.md files)', onClick: () => runWelcomeImport('md') },
+    { label: 'Eljohn ZIP / JSON project', onClick: () => runWelcomeImport('file') },
+  ]
+
   // ---- global search ----
   async function doSearch(q: string) {
     setGlobalQuery(q)
@@ -257,7 +284,11 @@ export default function App() {
             <p>Create a project. Everything stays on this machine in SQLite under:</p>
             <code>{rootPath || '~/EljohnManuscript'}</code>
             <p className="muted">No cloud. No accounts. No external AI. Your words, your files, your exports.</p>
-            <button className="primary" onClick={newProject}>Create Your First Project</button>
+            <button className="primary" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
+              {importBusy ? 'Importing…' : 'Import Book'}
+            </button>
+            <p className="muted">…or start empty:</p>
+            <button onClick={newProject}>Create Your First Project</button>
           </div>
         )}
 
@@ -386,6 +417,10 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {importMenu && (
+        <ContextMenu x={importMenu.x} y={importMenu.y} items={welcomeImportItems} onClose={() => setImportMenu(null)} />
+      )}
     </div>
   )
 }

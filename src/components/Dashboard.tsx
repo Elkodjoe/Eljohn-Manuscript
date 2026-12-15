@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { Project, Chapter, Activity, HealthReport } from '../types'
 import { PROJECT_STAGES } from '../types'
 import { api } from '../lib/db'
+import { ContextMenu, type MenuItem } from './ContextMenu'
 
 type Props = {
   project: Project
@@ -34,6 +35,34 @@ export default function Dashboard({ project, chapters, activity, onChanged, onJu
     onChanged()
   }
 
+  // ---- one-click import ----
+  const [importMenu, setImportMenu] = useState<{ x: number; y: number } | null>(null)
+  const [importMsg, setImportMsg] = useState('')
+  const [importBusy, setImportBusy] = useState(false)
+
+  async function runImport(kind: 'md' | 'file') {
+    setImportBusy(true)
+    try {
+      const r = kind === 'md'
+        ? await api.importMarkdownFolder(project.id)
+        : await api.importEljohnFile(project.id)
+      if (r) {
+        setImportMsg(`Imported ${r.count} chapters, ${r.words.toLocaleString()} words.`)
+        onChanged()
+      }
+    } catch (err: any) {
+      alert(err?.message || String(err))
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const importItems: MenuItem[] = [
+    { header: true, label: 'Import Book' },
+    { label: 'Folder of Markdown (.md files)', onClick: () => runImport('md') },
+    { label: 'Eljohn ZIP / JSON project', onClick: () => runImport('file') },
+  ]
+
   // ---- general tools: empty-chapter flags + project health check ----
   const emptyChapters = chapters.filter(c => (c.word_count || 0) === 0)
   const [health, setHealth] = useState<HealthReport | null>(null)
@@ -54,8 +83,14 @@ export default function Dashboard({ project, chapters, activity, onChanged, onJu
     <div className="panel">
       <div className="row-between">
         <h2>{project.title}</h2>
-        <button className="mini" onClick={() => setEditing(!editing)}>{editing ? 'Cancel' : '✎ Edit details'}</button>
+        <span>
+          <button className="primary" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
+            {importBusy ? 'Importing…' : 'Import Book'}
+          </button>{' '}
+          <button className="mini" onClick={() => setEditing(!editing)}>{editing ? 'Cancel' : '✎ Edit details'}</button>
+        </span>
       </div>
+      {importMsg && <div className="health-ok">{importMsg}</div>}
       {project.subtitle && <p className="muted">{project.subtitle}</p>}
 
       {editing ? (
@@ -164,6 +199,10 @@ export default function Dashboard({ project, chapters, activity, onChanged, onJu
           </div>
         ))}
       </div>
+
+      {importMenu && (
+        <ContextMenu x={importMenu.x} y={importMenu.y} items={importItems} onClose={() => setImportMenu(null)} />
+      )}
     </div>
   )
 }

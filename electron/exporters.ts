@@ -867,6 +867,65 @@ export function restoreChapterFromBuffer(pid: string, chapterId: string, fileNam
   return { matched: true, title: target.title, words: countWords(content) }
 }
 
+// ---------- one-click import: Markdown folder / Eljohn JSON / Eljohn backup ZIP ----------
+
+export type ImportRow = { title: string; content: string; kind?: string }
+
+/** Read a folder of .md files — one file becomes one chapter, filename (minus .md) is the title. */
+export function readMarkdownFolder(folder: string): ImportRow[] {
+  let entries: string[] = []
+  try { entries = fs.readdirSync(folder) } catch {
+    throw new Error('That folder could not be read. Pick a folder on this computer.')
+  }
+  const files = entries
+    .filter(f => f.toLowerCase().endsWith('.md') && fs.statSync(path.join(folder, f)).isFile())
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+  if (files.length === 0) throw new Error('No .md files found in that folder. Pick the folder that contains your chapter files.')
+  return files.map(f => ({ title: f.replace(/\.md$/i, ''), content: fs.readFileSync(path.join(folder, f), 'utf8') }))
+}
+
+/** Read an Eljohn project JSON export or a backup ZIP into importable rows. */
+export function parseImportFile(filePath: string): ImportRow[] {
+  let payload: any
+  try {
+    if (filePath.toLowerCase().endsWith('.zip')) {
+      const zip = new AdmZip(filePath)
+      const entry = zip.getEntry('dump.json')
+      if (!entry) throw new Error('no-dump')
+      payload = JSON.parse(entry.getData().toString('utf8'))
+    } else {
+      payload = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    }
+  } catch (err: any) {
+    if (err?.message === 'no-dump') throw new Error('That ZIP has no Eljohn project inside (no dump.json). Pick a backup made by Eljohn Manuscript.')
+    throw new Error('That file could not be read as an Eljohn project JSON. Pick a JSON exported by Eljohn Manuscript or a backup ZIP.')
+  }
+  const rows: ImportRow[] = (Array.isArray(payload?.chapters) ? payload.chapters : [])
+    .map((c: any) => ({ title: c.title || '', content: c.content_md || c.content || '', kind: c.kind }))
+  if (rows.length === 0) throw new Error('That file has no chapters to import.')
+  return rows
+}
+
+/** Insert rows as chapters at the end of the project. Returns count + total words. */
+export function importRows(pid: string, rows: ImportRow[], sourceLabel: string): { count: number; words: number } {
+  const db = openProjectDb(pid)
+  const start = (db.prepare('SELECT COALESCE(MAX(order_index),-1) m FROM chapters WHERE project_id=?').get(pid) as any).m + 1
+  let words = 0
+  db.transaction(() => {
+    rows.forEach((r, i) => {
+      const kind = r.kind === 'front' || r.kind === 'appendix' || r.kind === 'back' ? r.kind : 'chapter'
+      const w = countWords(r.content || '')
+      words += w
+      db.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at,kind,volume_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(uid(), pid, r.title || `Chapter ${start + i + 1}`, start + i, r.content || '', w, 'draft', nowIso(), nowIso(), kind, '')
+    })
+  })()
+  recordWordHistory(db, pid)
+  logActivity(db, pid, `Imported ${rows.length} chapter(s) from ${sourceLabel}`)
+  return { count: rows.length, words }
+}
+
 // ---------- QA report (fully offline, computed from the project DB) ----------
 
 function plainText(html: string): string {
