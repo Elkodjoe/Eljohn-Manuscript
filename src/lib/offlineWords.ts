@@ -65,8 +65,12 @@ export const TRANSLATIONS: Record<TranslationLang, Record<string, string>> = (()
   const out: Record<string, Record<string, string>> = {}
   for (const lang of TRANSLATION_LANGS) out[lang] = {}
   EN.forEach((word, i) => {
+    // row layout: [english, ...11 translations] — column 0 is the word itself
     ROWS[i].forEach((tr, li) => {
-      out[TRANSLATION_LANGS[li]][word] = tr
+      if (li === 0) return
+      const lang = TRANSLATION_LANGS[li - 1]
+      if (!lang) return
+      out[lang][word] = tr
     })
   })
   return out
