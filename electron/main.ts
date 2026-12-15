@@ -1,6 +1,7 @@
 import { app, BrowserWindow, ipcMain, dialog, shell, clipboard, Menu, MenuItem } from 'electron'
 import path from 'path'
 import fs from 'fs'
+import { lookupWord, lookupSynonyms } from './dict'
 import {
   ensureDirs, listProjects, createProject, getProject, openProjectDb, closeProjectDb, closeAllDbs,
   projectDir, uid, nowIso, countWords, logActivity, ROOT,
@@ -617,6 +618,11 @@ ipcMain.handle('shell:openPath', (_e, p: string) => shell.openPath(p))
 // ---------- clipboard ----------
 
 ipcMain.handle('clipboard:readText', () => clipboard.readText())
+
+// ---------- offline dictionary / thesaurus ----------
+
+ipcMain.handle('dict:lookup', (_e, word: string) => lookupWord(word))
+ipcMain.handle('syn:lookup', (_e, word: string) => lookupSynonyms(word))
 ipcMain.handle('clipboard:readHTML', () => clipboard.readHTML())
 ipcMain.handle('clipboard:writeText', (_e, t: string) => { clipboard.writeText(t || ''); return true })
 

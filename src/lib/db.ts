@@ -71,6 +71,9 @@ export const api = {
   migrateImport: (payload: unknown) => ipc()('migrate:import', payload),
   // import JSON into an existing project
   importIntoProject: (pid: string, payload: unknown) => ipc()('import:intoProject', pid, payload),
+  // offline dictionary / thesaurus (bundled WordSet data)
+  dictLookup: (word: string) => ipc()('dict:lookup', word),
+  synLookup: (word: string) => ipc()('syn:lookup', word),
   // AI (Ollama, localhost only, opt-in)
   aiCheck: () => ipc()('ai:check'),
   aiSuggest: (text: string, model: string) => ipc()('ai:suggest', text, model),

@@ -7,6 +7,8 @@ import { suggestImprovements, checkConnection, proofCheck, type Suggestion } fro
 import Modal from './Modal'
 import PageSetupModal from './PageSetupModal'
 import PrintPreview from './PrintPreview'
+import { ContextMenu, type MenuItem } from './ContextMenu'
+import { TRANSLATION_LANGS, translateWord } from '../lib/offlineWords'
 import {
   mdToEditableHtml, htmlToText, countHtmlWords,
   buildOffsetMap, rangeForOffset, placeCaretAtOffset, caretTextOffset, type OffsetMap,
@@ -83,6 +85,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
   const [showPageSetup, setShowPageSetup] = useState(false)
   const [showPrintPreview, setShowPrintPreview] = useState(false)
   const [colorMenu, setColorMenu] = useState<'font' | 'hilite' | null>(null)
+  const [miniColorMenu, setMiniColorMenu] = useState<'font' | 'hilite' | null>(null)
   const [recentColors, setRecentColors] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('eljohn-recent-colors') || '[]') } catch { return [] }
   })
@@ -128,6 +131,315 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
   }, [ribbonMin])
+
+  // ---------- right-click context menu / mini toolbar / read aloud ----------
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null)
+  const [miniBar, setMiniBar] = useState<{ x: number; y: number } | null>(null)
+  const [defineInfo, setDefineInfo] = useState<{ x: number; y: number; word: string; defs: { pos: string; def: string; syns: string[] }[] } | null>(null)
+  const [paraDialog, setParaDialog] = useState<{ x: number; y: number } | null>(null)
+  const [paraAlign, setParaAlign] = useState('')
+  const [paraLine, setParaLine] = useState('1')
+  const [paraSpace, setParaSpace] = useState('0/0')
+  const [paraIndent, setParaIndent] = useState(0)
+  const [paraFirst, setParaFirst] = useState(false)
+  const [raActive, setRaActive] = useState(false)
+  const [raPaused, setRaPaused] = useState(false)
+  const [raRate, setRaRate] = useState(1)
+  const [raVoice, setRaVoice] = useState('')
+  const [raVoices, setRaVoices] = useState<{ name: string; uri: string }[]>([])
+  const [raIdx, setRaIdx] = useState(-1)
+  const raSentsRef = useRef<{ text: string; start: number }[]>([])
+  const raIdxRef = useRef(0)
+  const raSearchRef = useRef(0)
+  const raRateRef = useRef(1)
+  const raVoiceRef = useRef('')
+  const raGenRef = useRef(0)
+  raRateRef.current = raRate
+  raVoiceRef.current = raVoice
+
+  function clearRaHighlight() {
+    try { (window as any).CSS.highlights.delete('read-aloud') } catch { /* highlight API unavailable */ }
+  }
+
+  function highlightSentenceAt(map: OffsetMap, start: number, len: number) {
+    try {
+      const root = editRef.current
+      const W = window as any
+      if (!root || !W.Highlight || !W.CSS || !W.CSS.highlights) return
+      const range = rangeForOffset(root, map, start, start + len)
+      if (range) W.CSS.highlights.set('read-aloud', new W.Highlight(range))
+    } catch { /* ignore */ }
+  }
+
+  function splitSentences(text: string): { text: string; start: number }[] {
+    const out: { text: string; start: number }[] = []
+    const re = /[^.!?]+[.!?]*/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].trim()) out.push({ text: m[0], start: m.index })
+      if (re.lastIndex === m.index) re.lastIndex++
+    }
+    return out
+  }
+
+  useEffect(() => {
+    const load = () => {
+      const v = window.speechSynthesis?.getVoices?.() || []
+      setRaVoices(v.map(x => ({ name: x.name, uri: x.voiceURI })))
+    }
+    load()
+    window.speechSynthesis?.addEventListener?.('voiceschanged', load)
+    return () => window.speechSynthesis?.removeEventListener?.('voiceschanged', load)
+  }, [])
+
+  function speakNext(map: OffsetMap) {
+    const synth = window.speechSynthesis
+    const gen = raGenRef.current
+    const i = raIdxRef.current
+    const sents = raSentsRef.current
+    if (!synth || i >= sents.length) { stopReading(); return }
+    setRaIdx(i)
+    highlightSentenceAt(map, sents[i].start, sents[i].text.length)
+    const u = new SpeechSynthesisUtterance(sents[i].text)
+    u.rate = raRateRef.current
+    const found = synth.getVoices().find(v => v.voiceURI === raVoiceRef.current)
+    if (found) u.voice = found
+    u.onend = () => {
+      if (gen !== raGenRef.current) return
+      raIdxRef.current = i + 1
+      raSearchRef.current = sents[i].start + sents[i].text.length
+      speakNext(map)
+    }
+    u.onerror = () => { if (gen === raGenRef.current) stopReading() }
+    synth.speak(u)
+  }
+
+  function startReading(source: string, map: OffsetMap) {
+    const synth = window.speechSynthesis
+    if (!synth) { alert('Read Aloud is not available on this system.'); return }
+    synth.cancel()
+    const sents = splitSentences(source)
+    if (!sents.length) return
+    raGenRef.current++
+    raSentsRef.current = sents
+    raIdxRef.current = 0
+    raSearchRef.current = 0
+    setRaActive(true)
+    setRaPaused(false)
+    speakNext(map)
+  }
+
+  function stopReading() {
+    raGenRef.current++
+    window.speechSynthesis?.cancel()
+    clearRaHighlight()
+    setRaActive(false)
+    setRaPaused(false)
+    setRaIdx(-1)
+    raIdxRef.current = 0
+  }
+
+  function readSelectionAloud() {
+    const root = editRef.current
+    const sel = window.getSelection()
+    if (!root || !sel || sel.isCollapsed) return
+    startReading(sel.toString(), buildOffsetMap(root))
+  }
+
+  function readBlockAloud() {
+    const root = editRef.current
+    if (!root) return
+    const blocks = selectedBlocks(root)
+    const text = blocks.map(b => b.textContent || '').join(' ')
+    startReading(text || root.textContent || '', buildOffsetMap(root))
+  }
+
+  function readChapterAloud() {
+    const root = editRef.current
+    if (!root) return
+    startReading(root.textContent || '', buildOffsetMap(root))
+  }
+
+  function togglePauseReading() {
+    const synth = window.speechSynthesis
+    if (!synth || !raActive) return
+    if (raPaused) { synth.resume(); setRaPaused(false) }
+    else { synth.pause(); setRaPaused(true) }
+  }
+
+  function currentWord(): string {
+    const sel = window.getSelection()
+    const t = sel ? sel.toString() : ''
+    const m = t.match(/[A-Za-z][A-Za-z'-]*/)
+    return m ? m[0] : ''
+  }
+
+  function expandToWord(): boolean {
+    const sel = window.getSelection()
+    if (!sel || sel.rangeCount === 0) return false
+    if (!sel.isCollapsed) return /[A-Za-z]/.test(sel.toString())
+    sel.modify('extend', 'backward', 'word')
+    let t = sel.toString()
+    if (!/[A-Za-z]/.test(t)) {
+      sel.collapseToStart()
+      sel.modify('extend', 'forward', 'word')
+      t = sel.toString()
+    }
+    if (!/[A-Za-z]/.test(t)) { sel.collapseToStart(); return false }
+    return true
+  }
+
+  function replaceSelectionWith(text: string) {
+    const sel = window.getSelection()
+    const root = editRef.current
+    if (!sel || !root || sel.rangeCount === 0) return
+    const range = sel.getRangeAt(0)
+    if (!root.contains(range.commonAncestorContainer)) return
+    root.focus()
+    range.deleteContents()
+    range.insertNode(document.createTextNode(text))
+    onInput()
+  }
+
+  function translateSubmenu(word: string): MenuItem[] {
+    if (!word) return [{ label: 'Translation requires selection', disabled: true }]
+    return TRANSLATION_LANGS.map(lang => {
+      const tr = translateWord(lang, word)
+      return {
+        label: lang + (tr ? ': ' + tr : ': not in offline dictionary'),
+        disabled: !tr,
+        submenu: tr ? [
+          { label: tr, header: true },
+          { label: 'Copy Translation', onClick: () => { api.writeClipboard(tr) } },
+          { label: 'Replace with Translation', onClick: () => replaceSelectionWith(tr) },
+        ] : undefined,
+      }
+    })
+  }
+
+  async function openContextMenu(x: number, y: number, expandAtPoint: boolean) {
+    if (view === 'pages') return
+    const root = editRef.current
+    if (!root) return
+    root.focus()
+    const sel = window.getSelection()
+    const inRoot = sel && sel.rangeCount > 0 && root.contains(sel.getRangeAt(0).commonAncestorContainer)
+    if (expandAtPoint && inRoot && sel!.isCollapsed) {
+      const r = document.caretRangeFromPoint(x, y)
+      if (r && root.contains(r.startContainer)) {
+        sel!.removeAllRanges()
+        sel!.addRange(r)
+      }
+    }
+    if (inRoot && sel!.isCollapsed) expandToWord()
+    const selText = (window.getSelection()?.toString() || '').trim()
+    const word = currentWord()
+    const syns = word ? await api.synLookup(word) : []
+
+    const items: MenuItem[] = []
+    items.push({ label: 'Undo', hint: 'Ctrl+Z', disabled: !canUndo, onClick: () => undo() })
+    items.push({ label: 'Redo', hint: 'Ctrl+Y', disabled: !canRedo, onClick: () => redo() })
+    items.push({ separator: true })
+    if (selText) {
+      items.push({ label: 'Cut', hint: 'Ctrl+X', onClick: () => doCut() })
+      items.push({ label: 'Copy', hint: 'Ctrl+C', onClick: () => doCopy() })
+    }
+    items.push({ label: 'Paste', hint: 'Ctrl+V', onClick: () => doPaste() })
+    items.push({ label: 'Paste as Plain Text', hint: 'Ctrl+Shift+V', onClick: () => doPastePlain() })
+    if (selText) {
+      items.push({ separator: true })
+      items.push({
+        label: 'Synonyms',
+        submenu: syns.length
+          ? syns.map((s: string) => ({ label: s, onClick: () => replaceSelectionWith(s) }))
+          : [{ label: 'No synonyms', disabled: true }],
+      })
+      items.push({ label: 'Translate', submenu: translateSubmenu(word) })
+      items.push({
+        label: 'Define',
+        disabled: !word,
+        onClick: async () => {
+          const r = await api.dictLookup(word)
+          setDefineInfo({ x, y, word, defs: r.defs })
+        },
+      })
+      items.push({
+        label: 'Read Aloud',
+        submenu: [
+          { label: 'Read Selection Aloud', onClick: () => readSelectionAloud() },
+          { label: 'Read Paragraph Aloud', onClick: () => readBlockAloud() },
+          { label: 'Read Chapter Aloud', onClick: () => readChapterAloud() },
+          { label: 'Stop Reading', disabled: !raActive, onClick: () => stopReading() },
+        ],
+      })
+    }
+    items.push({ separator: true })
+    items.push({
+      label: 'Font',
+      submenu: [
+        { label: 'Font Family', submenu: FONT_FAMILIES.map(f => ({ label: f, onClick: () => doFontFamily(f) })) },
+        { label: 'Font Size', submenu: FONT_SIZES.map(s => ({ label: String(s), onClick: () => doFontSize(s) })) },
+        { separator: true },
+        { label: 'Bold', hint: 'Ctrl+B', onClick: () => fmt('bold') },
+        { label: 'Italic', hint: 'Ctrl+I', onClick: () => fmt('italic') },
+        { label: 'Underline', hint: 'Ctrl+U', onClick: () => fmt('underline') },
+        { label: 'Strikethrough', onClick: () => fmt('strikeThrough') },
+        { separator: true },
+        { label: 'Font Color', submenu: FONT_COLORS.map(c => ({ label: c, swatch: c, onClick: () => doForeColor(c) })) },
+        { label: 'Highlight', submenu: [...HILITE_COLORS.map(c => ({ label: c, swatch: c, onClick: () => doHiliteColor(c) })), { label: 'No Highlight', onClick: () => doHiliteColor('transparent') }] },
+        { label: 'Clear Formatting', onClick: () => { editRef.current?.focus(); clearAllFormatting(editRef.current!); onInput() } },
+      ],
+    })
+    items.push({ label: 'Paragraph...', onClick: () => setParaDialog({ x, y }) })
+    items.push({ label: 'Styles', submenu: STYLE_LABELS.map(([v, l]) => ({ label: l, onClick: () => doBlockStyle(v) })) })
+    items.push({ label: 'Bulleted List', onClick: () => fmt('insertUnorderedList') })
+    items.push({ label: 'Numbered List', onClick: () => fmt('insertOrderedList') })
+    items.push({ separator: true })
+    items.push({ label: 'Select All', hint: 'Ctrl+A', onClick: () => { editRef.current?.focus(); document.execCommand('selectAll') } })
+    items.push({ label: 'Find', hint: 'Ctrl+F', onClick: () => openFind(false) })
+    items.push({ label: 'Replace', hint: 'Ctrl+H', onClick: () => openFind(true) })
+    items.push({ separator: true })
+    items.push({ label: 'Insert Comment', onClick: () => addComment() })
+    items.push({ label: 'Insert Footnote', onClick: () => insertFootnote() })
+    items.push({ label: 'Insert Link', hint: 'Ctrl+K', onClick: () => insertLink() })
+    setCtxMenu({ x, y, items })
+  }
+
+  // mini toolbar appears while text is selected in the editor
+  useEffect(() => {
+    function onSelChange() {
+      if (view === 'pages') { setMiniBar(null); return }
+      const sel = window.getSelection()
+      const root = editRef.current
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !root || !root.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        setMiniBar(null)
+        return
+      }
+      const rect = sel.getRangeAt(0).getBoundingClientRect()
+      if (!rect.width && !rect.height) { setMiniBar(null); return }
+      setMiniBar({ x: rect.left + rect.width / 2, y: rect.top })
+    }
+    document.addEventListener('selectionchange', onSelChange)
+    return () => document.removeEventListener('selectionchange', onSelChange)
+  }, [view])
+
+  function applyParaDialog() {
+    const root = editRef.current
+    if (!root) return
+    root.focus()
+    const blocks = selectedBlocks(root)
+    if (paraAlign) doAlign(paraAlign as 'left' | 'center' | 'right' | 'justify')
+    if (blocks.length) {
+      if (paraLine) setLineSpacing(blocks, paraLine)
+      const [b, a] = paraSpace.split('/')
+      setParagraphSpacing(blocks, b ? b + 'pt' : '', a ? a + 'pt' : '')
+      if (paraIndent !== 0) changeIndent(blocks, paraIndent)
+      if (paraFirst) setFirstLineIndent(blocks, true)
+    }
+    onInput()
+    setParaDialog(null)
+  }
+
 
   const editRef = useRef<HTMLDivElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -509,6 +821,13 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     }
     if (!mod) return
     if (e.key === 'Enter') { e.preventDefault(); insertPageBreak(); return }
+    if ((e.shiftKey && e.key === 'F10') || e.key === 'ContextMenu') {
+      e.preventDefault()
+      const sel = window.getSelection()
+      const rect = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).getBoundingClientRect() : editRef.current!.getBoundingClientRect()
+      openContextMenu(rect.left + 8, rect.bottom + 6, false)
+      return
+    }
     if (k === 's' && !e.shiftKey) { e.preventDefault(); doSaveVersion() }
     else if (k === 'b') { e.preventDefault(); fmt('bold') }
     else if (k === 'i') { e.preventDefault(); fmt('italic') }
@@ -1112,10 +1431,98 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
           onKeyDown={onKeyDown}
           onPaste={onPaste}
           onBlur={flushSave}
+          onContextMenu={e => { e.preventDefault(); openContextMenu(e.clientX, e.clientY, true) }}
           data-placeholder="Write here..."
         />
       </div>
-      {view === 'pages' && <PaginatedEditorView html={html} settings={settings} zoom={zoom} onSettingsChange={savePageSettings} />}
+      {miniBar && (
+        <div
+          className="mini-toolbar"
+          style={{ left: miniBar.x, top: Math.max(8, miniBar.y - 46) }}
+          onMouseDown={e => e.preventDefault()}
+        >
+          <button className="mini" onClick={() => fmt('bold')} title="Bold"><b>B</b></button>
+          <button className="mini" onClick={() => fmt('italic')} title="Italic"><i>I</i></button>
+          <button className="mini" onClick={() => fmt('underline')} title="Underline"><u>U</u></button>
+          <select defaultValue="" title="Font size" onChange={e => { if (e.target.value) doFontSize(parseInt(e.target.value, 10)); e.currentTarget.value = '' }}>
+            <option value="" disabled>Size</option>
+            {FONT_SIZES.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <span className="color-wrap">
+            <button className="mini color-btn" onClick={() => setMiniColorMenu(miniColorMenu === 'font' ? null : 'font')} title="Font color"><span className="color-chip" style={{ borderBottom: '3px solid #c00000' }}>A</span></button>
+            {miniColorMenu === 'font' && <ColorMenu colors={FONT_COLORS} recents={recentColors} onPick={doForeColor} onClose={() => setMiniColorMenu(null)} allowNone={false} />}
+          </span>
+          <span className="color-wrap">
+            <button className="mini color-btn" onClick={() => setMiniColorMenu(miniColorMenu === 'hilite' ? null : 'hilite')} title="Highlight"><span className="color-chip" style={{ background: '#ffff00' }}>ab</span></button>
+            {miniColorMenu === 'hilite' && <ColorMenu colors={HILITE_COLORS} recents={recentColors} onPick={doHiliteColor} onClose={() => setMiniColorMenu(null)} allowNone={true} />}
+          </span>
+          <button className="mini" onClick={() => doAlign('left')} title="Align left">⇤</button>
+          <button className="mini" onClick={() => doAlign('center')} title="Center">↔</button>
+          <button className="mini" onClick={() => doAlign('right')} title="Align right">⇥</button>
+        </div>
+      )}
+      {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />}
+      {defineInfo && (
+        <div className="define-popup" style={{ left: defineInfo.x, top: defineInfo.y }}>
+          <div className="row-between"><b>{defineInfo.word}</b><button className="mini" onClick={() => setDefineInfo(null)}>✕</button></div>
+          {defineInfo.defs.length === 0 && <div className="muted">No offline definition for this word.</div>}
+          {defineInfo.defs.slice(0, 4).map((d, i) => (
+            <div key={i} className="define-def"><small>{d.pos}</small> {d.def}</div>
+          ))}
+        </div>
+      )}
+      {paraDialog && (
+        <div className="para-dialog" style={{ left: paraDialog.x, top: paraDialog.y }}>
+          <div className="row-between"><b>Paragraph</b><button className="mini" onClick={() => setParaDialog(null)}>✕</button></div>
+          <label>Alignment
+            <select value={paraAlign} onChange={e => setParaAlign(e.target.value)}>
+              <option value="">(keep)</option>
+              <option value="left">Left</option>
+              <option value="center">Center</option>
+              <option value="right">Right</option>
+              <option value="justify">Justify</option>
+            </select>
+          </label>
+          <label>Line spacing
+            <select value={paraLine} onChange={e => setParaLine(e.target.value)}>
+              {['1', '1.15', '1.5', '2'].map(v => <option key={v} value={v}>{v}</option>)}
+            </select>
+          </label>
+          <label>Space before/after
+            <select value={paraSpace} onChange={e => setParaSpace(e.target.value)}>
+              <option value="0/0">0 / 0 pt</option>
+              <option value="6/6">6 / 6 pt</option>
+              <option value="12/12">12 / 12 pt</option>
+              <option value="0/6">0 / 6 pt</option>
+              <option value="12/0">12 / 0 pt</option>
+            </select>
+          </label>
+          <div className="btn-row">
+            <button className="mini" onClick={() => setParaIndent(paraIndent - 1)}>Less indent</button>
+            <button className="mini" onClick={() => setParaIndent(paraIndent + 1)}>More indent</button>
+            <label className="check-row"><input type="checkbox" checked={paraFirst} onChange={e => setParaFirst(e.target.checked)} />First-line</label>
+          </div>
+          <div className="btn-row">
+            <button className="primary" onClick={applyParaDialog}>Apply</button>
+            <button onClick={() => setParaDialog(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {raActive && (
+        <div className="ra-bar">
+          <button className="mini" onClick={togglePauseReading} title={raPaused ? 'Resume' : 'Pause'}>{raPaused ? '▶' : '❚❚'}</button>
+          <button className="mini" onClick={stopReading} title="Stop">■</button>
+          <span className="muted">{raIdx >= 0 ? `sentence ${raIdx + 1} of ${raSentsRef.current.length}` : ''}</span>
+          <select value={raRate} onChange={e => setRaRate(parseFloat(e.target.value))} title="Speed">
+            {[0.5, 1, 1.5, 2].map(r => <option key={r} value={r}>{r}x</option>)}
+          </select>
+          <select value={raVoice} onChange={e => setRaVoice(e.target.value)} title="Voice">
+            <option value="">System default</option>
+            {raVoices.map(v => <option key={v.uri} value={v.uri}>{v.name}</option>)}
+          </select>
+        </div>
+      )}
+      {view === 'pages' && <div className="pages-wrap" onContextMenu={e => e.preventDefault()}><PaginatedEditorView html={html} settings={settings} zoom={zoom} onSettingsChange={savePageSettings} /></div>}
     </div>
   )
 }

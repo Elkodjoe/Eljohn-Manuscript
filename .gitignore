@@ -3,3 +3,7 @@ dist/
 dist-electron/
 *.db
 tsconfig.tsbuildinfo
+EljohnManuscript/
+dist.zip
+*.zip
+eljohn-two-directions-import*

@@ -13,6 +13,8 @@ asarUnpack:
 extraResources:
   - from: assets/icon.png
     to: icon.png
+  - from: electron/resources
+    to: eljohn-data
 win:
   icon: assets/icon.png
   target:

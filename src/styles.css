@@ -273,3 +273,126 @@ code { background: var(--bg3); padding: 2px 6px; border-radius: 4px; font-size: 
 .tb-group.collapsed .grp-body { display: none; }
 .grp-toggle { font-size: 10px; padding: 1px 5px; opacity: 0.6; }
 .grp-toggle:hover { opacity: 1; }
+
+/* ---------- right-click context menu ---------- */
+.ctx-menu {
+  position: fixed;
+  min-width: 200px;
+  max-width: 320px;
+  background: var(--bg2, #ffffff);
+  color: var(--text, #1a1a1a);
+  border: 1px solid rgba(0,0,0,0.18);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.22);
+  padding: 4px 0;
+  z-index: 1000;
+  user-select: none;
+  font-size: 13px;
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 14px 6px 12px;
+  background: none;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.ctx-item:hover:not(.disabled) { background: rgba(128,128,128,0.15); }
+.ctx-item.disabled { opacity: 0.45; cursor: default; }
+.ctx-item.open { background: rgba(128,128,128,0.2); }
+.ctx-item.header { cursor: default; font-weight: 600; opacity: 0.7; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+.ctx-item.header:hover { background: none; }
+.ctx-hint { margin-left: auto; padding-left: 18px; opacity: 0.55; font-size: 11px; }
+.ctx-arrow { margin-left: auto; padding-left: 12px; font-size: 10px; }
+.ctx-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; border: 1px solid rgba(0,0,0,0.25); flex-shrink: 0; }
+.ctx-sep { height: 1px; margin: 4px 8px; background: rgba(128,128,128,0.3); }
+
+/* ---------- mini toolbar on selection ---------- */
+.mini-toolbar {
+  position: fixed;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px;
+  background: var(--bg2, #ffffff);
+  color: var(--text, #1a1a1a);
+  border: 1px solid rgba(0,0,0,0.18);
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.2);
+  z-index: 900;
+}
+.mini-toolbar .mini { padding: 3px 6px; }
+.color-wrap { position: relative; display: inline-flex; }
+.color-wrap .color-menu { left: 0; top: 100%; }
+.color-chip { font-weight: 700; font-size: 12px; }
+
+/* ---------- define popup ---------- */
+.define-popup {
+  position: fixed;
+  width: 320px;
+  max-height: 300px;
+  overflow-y: auto;
+  background: var(--bg2, #ffffff);
+  color: var(--text, #1a1a1a);
+  border: 1px solid rgba(0,0,0,0.18);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.22);
+  padding: 10px 12px;
+  z-index: 1000;
+  font-size: 13px;
+}
+.define-def { margin: 6px 0; line-height: 1.4; }
+.define-def small { color: #888; margin-right: 6px; font-style: italic; }
+
+/* ---------- paragraph dialog ---------- */
+.para-dialog {
+  position: fixed;
+  width: 280px;
+  background: var(--bg2, #ffffff);
+  color: var(--text, #1a1a1a);
+  border: 1px solid rgba(0,0,0,0.18);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.22);
+  padding: 12px;
+  z-index: 1000;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.para-dialog label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.para-dialog .btn-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.check-row { flex-direction: row !important; align-items: center; gap: 5px !important; }
+.row-between { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+
+/* ---------- read-aloud bar ---------- */
+.ra-bar {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg2, #ffffff);
+  color: var(--text, #1a1a1a);
+  border: 1px solid rgba(0,0,0,0.18);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.25);
+  z-index: 950;
+  font-size: 12px;
+}
+.ra-bar select { max-width: 140px; }
+
+/* read-aloud sentence highlight (CSS Custom Highlight API) */
+::highlight(read-aloud) {
+  background: #ffe066;
+  color: inherit;
+}
