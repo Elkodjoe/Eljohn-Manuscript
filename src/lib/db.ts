@@ -73,6 +73,7 @@ export const api = {
   exportEpub: (pid: string) => ipc()('export:epub', pid),
   exportHtml: (pid: string) => ipc()('export:html', pid),
   exportTxt: (pid: string) => ipc()('export:txt', pid),
+  exportProjectZip: (pid: string) => ipc()('export:projectZip', pid) as Promise<{ path: string; count: number; words: number }>,
   // QA / preservation
   qaReport: (pid: string) => ipc()('qa:report', pid),
   findDuplicates: (pid: string) => ipc()('duplicates:find', pid),

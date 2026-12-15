@@ -11,7 +11,7 @@ import {
   buildDocx, buildPrintHtml, bookToMarkdown, buildJsonDump,
   createBackup, listBackups, restoreBackup, pruneBackups,
   chapterDisplayNumbers, findDuplicates, buildQaReport, validateBackup, buildTxt, buildHealthReport, restoreChapterFromBuffer,
-  readMarkdownFolder, parseImportFile, importRows,
+  readMarkdownFolder, parseImportFile, importRows, exportProjectZip,
 } from './exporters'
 import { buildEpub } from './epub'
 
@@ -277,7 +277,10 @@ ipcMain.handle('chapters:update', (_e, pid: string, chapterId: string, patch: an
     sets.push('updated_at=?'); vals.push(nowIso(), chapterId)
     d.prepare(`UPDATE chapters SET ${sets.join(', ')} WHERE id=?`).run(...vals)
     d.prepare('UPDATE projects SET updated_at=? WHERE id=?').run(nowIso(), pid)
-    if (patch.content_md !== undefined) recordWordHistory(db(pid), pid)
+    if (patch.content_md !== undefined) {
+      const typedDelta = countWords(patch.content_md) - (ch.word_count || 0)
+      recordWordHistory(db(pid), pid, typedDelta)
+    }
   }
   return d.prepare('SELECT * FROM chapters WHERE id=?').get(chapterId)
 })
@@ -381,7 +384,7 @@ ipcMain.handle('versions:restore', (_e, pid: string, versionId: string) => {
   }
   d.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
     .run(v.content_md, countWords(v.content_md), nowIso(), v.chapter_id)
-  recordWordHistory(db(pid), pid)
+  recordWordHistory(db(pid), pid, 0)
   logActivity(d, pid, 'Version restored')
   return d.prepare('SELECT * FROM chapters WHERE id=?').get(v.chapter_id)
 })
@@ -487,7 +490,7 @@ ipcMain.handle('tracked:setStatus', (_e, pid: string, id: string, status: string
         .run(uid(), ch.id, ch.content_md, nowIso(), 'Before accepted edit')
       d.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
         .run(updated, countWords(updated), nowIso(), ch.id)
-      recordWordHistory(db(pid), pid)
+      recordWordHistory(db(pid), pid, countWords(updated) - (ch.word_count || 0))
     }
   }
   d.prepare('UPDATE tracked_changes SET status=? WHERE id=?').run(status, id)
@@ -749,6 +752,8 @@ ipcMain.handle('export:json', (_e, pid: string) => {
   return target
 })
 
+ipcMain.handle('export:projectZip', (_e, pid: string) => exportProjectZip(pid))
+
 ipcMain.handle('exports:list', (_e, pid: string) => {
   const dir = path.join(projectDir(pid), 'exports')
   if (!fs.existsSync(dir)) return []
@@ -823,7 +828,7 @@ ipcMain.handle('import:intoProject', (_e, pid: string, payload: any) => {
     }
   })()
   logActivity(d, pid, `Imported ${chapters.length} chapter(s) from JSON into this project`)
-  recordWordHistory(d, pid)
+  recordWordHistory(d, pid, 0)
   return getProject(pid)
 })
 

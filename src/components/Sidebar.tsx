@@ -1,5 +1,8 @@
+import { useState } from 'react'
 import type { Project, Chapter } from '../types'
+import { api } from '../lib/db'
 import ChapterList from './ChapterList'
+import { ContextMenu, type MenuItem } from './ContextMenu'
 
 type Props = {
   projects: Project[]
@@ -26,6 +29,26 @@ type Props = {
 }
 
 export default function Sidebar(p: Props) {
+  const [projMenu, setProjMenu] = useState<{ x: number; y: number; project: Project } | null>(null)
+
+  async function exportZip(pr: Project) {
+    try {
+      const r = await api.exportProjectZip(pr.id)
+      alert(`Exported ${r.count} chapters, ${r.words.toLocaleString()} words to ${r.path}`)
+    } catch (err: any) {
+      alert('Export failed: ' + (err?.message || err))
+    }
+  }
+
+  function projectMenuItems(pr: Project): MenuItem[] {
+    return [
+      { header: true, label: pr.title },
+      { label: 'Export Project ZIP', onClick: () => exportZip(pr) },
+      { separator: true },
+      { label: 'Delete Project', onClick: () => { if (confirm('Delete project "' + pr.title + '" and ALL its chapters? The folder moves to the Recycle Bin.')) p.onDeleteProject(pr.id) } },
+    ]
+  }
+
   return (
     <aside className={'sidebar' + (p.focusMode ? ' hidden' : '')}>
       <h1>Eljohn<br />Manuscript</h1>
@@ -41,10 +64,19 @@ export default function Sidebar(p: Props) {
         <div key={pr.id} className={pr.id === p.projectId ? 'item active' : 'item'}>
           <span className="item-main" onClick={() => p.onSelectProject(pr.id)}>{pr.title}</span>
           <span className="item-actions">
-            <button className="mini" onClick={() => { if (confirm('Delete project "' + pr.title + '" and ALL its chapters? The folder moves to the Recycle Bin.')) p.onDeleteProject(pr.id) }}>✕</button>
+            <button className="mini" onClick={e => { e.stopPropagation(); setProjMenu({ x: e.clientX, y: e.clientY, project: pr }) }} title="Project menu">⋯</button>
           </span>
         </div>
       ))}
+
+      {projMenu && (
+        <ContextMenu
+          x={projMenu.x}
+          y={projMenu.y}
+          items={projectMenuItems(projMenu.project)}
+          onClose={() => setProjMenu(null)}
+        />
+      )}
 
       {p.projectId && (
         <>

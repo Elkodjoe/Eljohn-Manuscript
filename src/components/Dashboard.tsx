@@ -63,6 +63,22 @@ export default function Dashboard({ project, chapters, activity, onChanged, onJu
     { label: 'Eljohn ZIP / JSON project', onClick: () => runImport('file') },
   ]
 
+  // ---- one-click export ----
+  const [exportMsg, setExportMsg] = useState('')
+  const [exportBusy, setExportBusy] = useState(false)
+
+  async function runExportZip() {
+    setExportBusy(true)
+    try {
+      const r = await api.exportProjectZip(project.id)
+      setExportMsg(`Exported ${r.count} chapters, ${r.words.toLocaleString()} words to ${r.path}`)
+    } catch (err: any) {
+      alert('Export failed: ' + (err?.message || err))
+    } finally {
+      setExportBusy(false)
+    }
+  }
+
   // ---- general tools: empty-chapter flags + project health check ----
   const emptyChapters = chapters.filter(c => (c.word_count || 0) === 0)
   const [health, setHealth] = useState<HealthReport | null>(null)
@@ -87,10 +103,14 @@ export default function Dashboard({ project, chapters, activity, onChanged, onJu
           <button className="import-btn" disabled={importBusy} onClick={e => setImportMenu({ x: e.clientX, y: e.clientY })}>
             {importBusy ? 'Importing…' : 'Import Book'}
           </button>{' '}
+          <button className="primary" disabled={exportBusy} onClick={runExportZip} title="ZIP with every chapter as .md + project.json + checksum manifest">
+            {exportBusy ? 'Exporting…' : 'Export Book'}
+          </button>{' '}
           <button className="mini" onClick={() => setEditing(!editing)}>{editing ? 'Cancel' : '✎ Edit details'}</button>
         </span>
       </div>
       {importMsg && <div className="health-ok">{importMsg}</div>}
+      {exportMsg && <div className="health-ok" style={{ wordBreak: 'break-all' }}>{exportMsg}</div>}
       {project.subtitle && <p className="muted">{project.subtitle}</p>}
 
       {editing ? (

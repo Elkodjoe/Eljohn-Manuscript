@@ -633,6 +633,36 @@ export function buildJsonDump(pid: string): string {
   return JSON.stringify(dump, null, 2)
 }
 
+// ---------- Project ZIP export (portable: chapters as .md + project.json + manifest) ----------
+
+export function exportProjectZip(pid: string): { path: string; count: number; words: number } {
+  ensureDirs()
+  const { project, chapters } = getProject(pid)
+  const zip = new AdmZip()
+  let words = 0
+  chapters.forEach((c: any, i: number) => {
+    const n = String(i + 1).padStart(2, '0')
+    const name = `${n}-${slugify(c.title || 'chapter')}.md`
+    zip.addFile(`chapters/${name}`, Buffer.from(c.content_md || '', 'utf8'))
+    words += c.word_count || 0
+  })
+  zip.addFile('project.json', Buffer.from(buildJsonDump(pid), 'utf8'))
+  const crypto = require('crypto') as typeof import('crypto')
+  const manifest: Record<string, string> = {}
+  for (const entry of zip.getEntries()) {
+    if (entry.isDirectory) continue
+    manifest[entry.entryName] = crypto.createHash('sha256').update(entry.getData()).digest('hex')
+  }
+  zip.addFile('manifest.json', Buffer.from(JSON.stringify({ format: 'eljohn-project-manifest-v1', files: manifest }, null, 2), 'utf8'))
+  const stamp = nowIso().replace(/[:.]/g, '-')
+  const dir = path.join(projectDir(pid), 'exports')
+  fs.mkdirSync(dir, { recursive: true })
+  const out = path.join(dir, `${slugify(project.title)}-project-${stamp}.zip`)
+  zip.writeZip(out)
+  logActivity(openProjectDb(pid), pid, `Project ZIP exported: ${chapters.length} chapters, ${words.toLocaleString()} words`)
+  return { path: out, count: chapters.length, words }
+}
+
 // ---------- ZIP backup / restore ----------
 
 export function createBackup(pid: string, label: string | null): string {
@@ -862,7 +892,7 @@ export function restoreChapterFromBuffer(pid: string, chapterId: string, fileNam
     .run(uid(), chapterId, target.content_md || '', nowIso(), 'Before restore from file: ' + (fileName || 'unknown'))
   db.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
     .run(content, countWords(content), nowIso(), chapterId)
-  recordWordHistory(db, pid)
+  recordWordHistory(db, pid, 0)
   logActivity(db, pid, `Restored "${target.title}" from ${fileName} (${countWords(content)} words)`)
   return { matched: true, title: target.title, words: countWords(content) }
 }
@@ -921,7 +951,7 @@ export function importRows(pid: string, rows: ImportRow[], sourceLabel: string):
         .run(uid(), pid, r.title || `Chapter ${start + i + 1}`, start + i, r.content || '', w, 'draft', nowIso(), nowIso(), kind, '')
     })
   })()
-  recordWordHistory(db, pid)
+  recordWordHistory(db, pid, 0)
   logActivity(db, pid, `Imported ${rows.length} chapter(s) from ${sourceLabel}`)
   return { count: rows.length, words }
 }

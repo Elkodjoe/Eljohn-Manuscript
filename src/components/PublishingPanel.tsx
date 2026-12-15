@@ -126,20 +126,32 @@ export default function PublishingPanel({ project, chapters, backups, exports: e
 
       <h3>Export</h3>
       <div className="btn-row">
-        <button disabled={busy !== ''} onClick={() => runExport('docx', () => api.exportDocx(project.id, null, true))}>
-          {busy === 'docx' ? 'Working...' : 'Whole book → DOCX'}
+        <button className="big" disabled={busy !== ''} onClick={async () => {
+          setBusy('zip')
+          try {
+            const r = await api.exportProjectZip(project.id)
+            alert(`Exported ${r.count} chapters, ${r.words.toLocaleString()} words to ${r.path}`)
+            onRefreshArtifacts()
+          } catch (err: any) {
+            alert('Export failed: ' + (err?.message || err))
+          } finally { setBusy('') }
+        }}>{busy === 'zip' ? 'Working...' : '⬇ Export Project ZIP'}</button>
+        <button className="big" disabled={busy !== ''} onClick={() => runExport('docx', () => api.exportDocx(project.id, null, true))}>
+          {busy === 'docx' ? 'Working...' : '⬇ Export DOCX'}
         </button>
+        <button className="big" disabled={busy !== ''} onClick={doEpub}>
+          {busy === 'epub' ? 'Working...' : '⬇ Export EPUB'}
+        </button>
+        <button className="big" disabled={busy !== ''} onClick={() => runExport('pdf', () => api.exportPdf(project.id, true))}>
+          {busy === 'pdf' ? 'Working...' : '⬇ Export PDF'}
+        </button>
+      </div>
+      <div className="btn-row">
         <button disabled={busy !== '' || !chapters.length} onClick={() => runExport('docxc', async () => {
           let last: string | null = null
           for (const c of chapters) last = await api.exportDocx(project.id, c.id, true)
           return last
         })}>{busy === 'docxc' ? 'Working...' : 'Per-chapter → DOCX'}</button>
-        <button disabled={busy !== ''} onClick={() => runExport('pdf', () => api.exportPdf(project.id, true))}>
-          {busy === 'pdf' ? 'Working...' : 'Whole book → PDF'}
-        </button>
-        <button disabled={busy !== ''} onClick={doEpub}>
-          {busy === 'epub' ? 'Working...' : 'Whole book → EPUB 3'}
-        </button>
         <button disabled={busy !== ''} onClick={() => runExport('html', () => api.exportHtml(project.id))}>Whole book → HTML</button>
         <button disabled={busy !== ''} onClick={() => runExport('txt', () => api.exportTxt(project.id))}>Whole book → TXT</button>
         <button disabled={busy !== ''} onClick={() => runExport('md', () => api.exportMarkdown(project.id))}>Whole book → Markdown</button>

@@ -95,6 +95,9 @@ export function openProjectDb(id: string, title?: string): Database.Database {
   try { db.exec("ALTER TABLE chapters ADD COLUMN kind TEXT DEFAULT 'chapter'") } catch { /* exists */ }
   try { db.exec('ALTER TABLE projects ADD COLUMN numbering_restart INTEGER DEFAULT 0') } catch { /* exists */ }
   try { db.exec("ALTER TABLE projects ADD COLUMN language TEXT DEFAULT 'en'") } catch { /* exists */ }
+  // migration: tracker counts typed words only (imports must not inflate "today")
+  try { db.exec('ALTER TABLE word_history ADD COLUMN typed INTEGER DEFAULT 0') } catch { /* exists */ }
+  ensureTrackerFix(db)
   dbs.set(id, db)
   return db
 }
@@ -173,28 +176,40 @@ export function projectTotalWords(db: Database.Database, pid: string): number {
 }
 
 // Record the day's word total automatically. No manual logging.
-export function recordWordHistory(db: Database.Database, pid: string) {
+// `typedDelta` counts ONLY real edits (typing, deleting) from the editor.
+// Imports, restores, reorders and deletes pass 0 — they must never inflate
+// "words written today".
+export function recordWordHistory(db: Database.Database, pid: string, typedDelta = 0) {
   const total = projectTotalWords(db, pid)
   const today = new Date().toISOString().slice(0, 10)
-  const prev = db.prepare('SELECT total_words FROM word_history WHERE project_id=? AND date<? ORDER BY date DESC LIMIT 1')
-    .get(pid, today) as any
-  const baseline = prev ? prev.total_words : 0
-  const existing = db.prepare('SELECT total_words FROM word_history WHERE project_id=? AND date=?').get(pid, today) as any
+  const existing = db.prepare('SELECT typed FROM word_history WHERE project_id=? AND date=?').get(pid, today) as any
+  const typed = Math.max(0, ((existing?.typed as number) || 0) + typedDelta)
   if (existing) {
-    if (total > existing.total_words) {
-      db.prepare('UPDATE word_history SET total_words=?, written=? WHERE project_id=? AND date=?')
-        .run(total, Math.max(0, total - baseline), pid, today)
-    }
+    db.prepare('UPDATE word_history SET total_words=?, written=?, typed=? WHERE project_id=? AND date=?')
+      .run(total, typed, typed, pid, today)
   } else {
-    db.prepare('INSERT INTO word_history(project_id,date,total_words,written) VALUES(?,?,?,?)')
-      .run(pid, today, total, Math.max(0, total - baseline))
+    db.prepare('INSERT INTO word_history(project_id,date,total_words,written,typed) VALUES(?,?,?,?,?)')
+      .run(pid, today, total, typed, typed)
   }
+}
+
+// One-time repair: earlier versions counted imported chapters as "words
+// written today". Clear today's inflated count on first launch of the fix.
+export function ensureTrackerFix(db: Database.Database) {
+  db.prepare('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)').run()
+  const done = db.prepare('SELECT value FROM meta WHERE key=?').get('tracker-typed-fix') as any
+  if (done) return
+  const today = new Date().toISOString().slice(0, 10)
+  const pidRow = db.prepare('SELECT id FROM projects LIMIT 1').get() as { id?: string } | undefined
+  db.prepare('UPDATE word_history SET written=0, typed=0 WHERE project_id=? AND date=?')
+    .run(pidRow?.id ?? '', today)
+  db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)').run('tracker-typed-fix', nowIso())
 }
 
 export function getTracker(db: Database.Database, pid: string) {
   const total = projectTotalWords(db, pid)
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(pid) as any
-  const history = db.prepare('SELECT date, total_words, written FROM word_history WHERE project_id=? ORDER BY date').all(pid)
+  const history = db.prepare('SELECT date, total_words, written, typed FROM word_history WHERE project_id=? ORDER BY date').all(pid)
   const chapters = db.prepare(`SELECT id,title,status,word_count,order_index,kind,volume_id FROM chapters WHERE project_id=?
     ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 WHEN 'appendix' THEN 2 ELSE 3 END, order_index`).all(pid)
   const lastSaved = (db.prepare('SELECT MAX(updated_at) m FROM chapters WHERE project_id=?').get(pid) as any).m

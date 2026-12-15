@@ -31,6 +31,25 @@ export default function ChapterList({ projectId, chapters, chapterId, onSelect, 
   const [wizardOpen, setWizardOpen] = useState(false)
   const [ctx, setCtx] = useState<{ x: number; y: number; chapter: Chapter } | null>(null)
   const [restoring, setRestoring] = useState<string | null>(null)
+  const [dragId, setDragId] = useState<string | null>(null)
+
+  // Drag-drop reorder: dropping a chapter on another one moves it to that
+  // position. If the types differ, the dropped chapter adopts the target's
+  // type (e.g. Appendix → Normal Chapter). Front matter keeps its type.
+  async function dropOn(target: Chapter) {
+    const dragged = chapters.find(c => c.id === dragId)
+    setDragId(null)
+    if (!dragged || dragged.id === target.id || target.kind === 'front') return
+    if (dragged.kind !== target.kind) await api.updateChapter(projectId, dragged.id, { kind: target.kind })
+    const list = chapters
+      .filter(c => c.kind === target.kind && c.id !== dragged.id)
+      .slice()
+      .sort((a, b) => a.order_index - b.order_index)
+    const at = list.findIndex(c => c.id === target.id)
+    list.splice(at < 0 ? list.length : at, 0, dragged)
+    await api.reorderChapters(projectId, list.map(c => c.id))
+    onChanged()
+  }
 
   useEffect(() => {
     if (!projectId) { setSections([]); return }
@@ -144,6 +163,11 @@ export default function ChapterList({ projectId, chapters, chapterId, onSelect, 
       <div
         key={c.id}
         className={c.id === chapterId ? 'item active' : 'item'}
+        draggable
+        onDragStart={() => setDragId(c.id)}
+        onDragEnd={() => setDragId(null)}
+        onDragOver={e => { if (dragId && dragId !== c.id) e.preventDefault() }}
+        onDrop={e => { e.preventDefault(); dropOn(c) }}
         onContextMenu={e => { e.preventDefault(); setCtx({ x: e.clientX, y: e.clientY, chapter: c }) }}
       >
         <span className="item-main" onClick={() => onSelect(c.id)}>
