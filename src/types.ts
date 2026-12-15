@@ -14,16 +14,25 @@ export type Chapter = {
 export type Section = { id: string; project_id: string; title: string; kind: string; order_index: number; created_at: string }
 export type QaReport = {
   totalWords: number; readingMinutes: number; readingLevel: number;
-  chapterCount: number; frontMatterCount: number; appendixCount: number;
+  chapterCount: number; frontMatterCount: number; appendixCount: number; backMatterCount?: number;
   statusCounts: Record<string, number>;
   perChapter: { id: string; title: string; status: string; kind: string; words: number; readingMinutes: number; sentences: number }[];
   repeatedPhrases: { phrase: string; count: number }[];
   unresolvedComments: number;
-  duplicates: { hash: string; chapters: { id: string; title: string }[] }[];
+  duplicates: { hash: string; chapters: { id: string; title: string; words: number }[] }[];
   readinessScore: number;
   readinessChecks: { label: string; pass: boolean }[];
   numbers: { id: string; number: number | null; label: string }[];
 }
+export type HealthReport = {
+  emptyChapters: { id: string; title: string; kind: string }[];
+  outOfOrder: { id: string; title: string }[];
+  duplicates: { hash: string; chapters: { id: string; title: string; words: number }[] }[];
+  numberingGaps: number[];
+  totals: { chapters: number; words: number; front: number; appendix: number; back: number; numbered: number };
+  checkedAt: string;
+}
+export type RestoreLookup = { matched: boolean; title?: string; words?: number; candidates?: { index: number; title: string; words: number }[]; targetTitle?: string }
 export type BackupValidation = { ok: boolean; checked: number; errors: string[]; hasManifest: boolean }
 export type Version = { id: string; chapter_id: string; content_md: string; created_at: string; label: string }
 export type ResearchNote = { id: string; project_id: string; title: string; content: string; source: string; tags: string; linked_chapter: string | null; created_at: string }

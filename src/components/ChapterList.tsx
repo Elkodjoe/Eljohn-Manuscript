@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import type { Chapter, Section } from '../types'
 import { CHAPTER_STATUSES } from '../types'
 import { api } from '../lib/db'
+import { ContextMenu, type MenuItem } from './ContextMenu'
+import type { RestoreLookup } from '../types'
 
 type Props = {
   projectId: string
@@ -27,6 +29,8 @@ const FRONT_MATTER_TEMPLATES: { name: string; title: string; content: string }[]
 export default function ChapterList({ projectId, chapters, chapterId, onSelect, onAdd, onRename, onDelete, onMove, filter, onChanged }: Props) {
   const [sections, setSections] = useState<Section[]>([])
   const [wizardOpen, setWizardOpen] = useState(false)
+  const [ctx, setCtx] = useState<{ x: number; y: number; chapter: Chapter } | null>(null)
+  const [restoring, setRestoring] = useState<string | null>(null)
 
   useEffect(() => {
     if (!projectId) { setSections([]); return }
@@ -35,6 +39,60 @@ export default function ChapterList({ projectId, chapters, chapterId, onSelect, 
 
   const q = filter.toLowerCase()
   const shown = q ? chapters.filter(c => (c.title + ' ' + c.content_md).toLowerCase().includes(q)) : chapters
+
+  // ---- empty-chapter recovery: restore ONE chapter from JSON or backup ZIP ----
+  function bufToB64(buf: ArrayBuffer): string {
+    const bytes = new Uint8Array(buf)
+    let bin = ''
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+    return btoa(bin)
+  }
+  async function restoreChapter(c: Chapter, pickIndex?: number) {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = '.json,.zip'
+    input.onchange = async () => {
+      const file = input.files && input.files[0]
+      if (!file) return
+      setRestoring(c.id)
+      try {
+        const b64 = bufToB64(await file.arrayBuffer())
+        const r: RestoreLookup = await api.restoreChapterFromData(projectId, c.id, file.name, b64, pickIndex)
+        if (r.matched) {
+          alert(`Restored "${r.title}" — ${r.words!.toLocaleString()} words from ${file.name}.`)
+          onChanged()
+        } else if (r.candidates && r.candidates.length > 0) {
+          const list = r.candidates.map((x: { index: number; title: string; words: number }) => `${x.index}: ${x.title} (${x.words.toLocaleString()}w)`).join('\n')
+          const answer = prompt(`No chapter titled "${r.targetTitle}" in ${file.name}.\nPick a chapter by number:\n\n${list}`)
+          if (answer !== null) {
+            const idx = Number(answer)
+            if (Number.isInteger(idx) && r.candidates.some(x => x.index === idx)) {
+              await restoreChapterByIndex(c, file, b64, idx)
+            }
+          }
+        } else {
+          alert('That file has no chapters to restore from.')
+        }
+      } catch (err: any) {
+        alert('Restore failed: ' + (err?.message || err))
+      } finally {
+        setRestoring(null)
+      }
+    }
+    input.click()
+  }
+  async function restoreChapterByIndex(c: Chapter, file: File, b64: string, idx: number) {
+    const r = await api.restoreChapterFromData(projectId, c.id, file.name, b64, idx)
+    if (r.matched) {
+      alert(`Restored "${r.title}" — ${r.words.toLocaleString()} words from ${file.name}.`)
+      onChanged()
+    }
+  }
+
+  async function setKind(c: Chapter, kind: string) {
+    await api.updateChapter(projectId, c.id, { kind })
+    onChanged()
+  }
 
   async function addVolume() {
     const title = prompt('Volume title:', `Volume ${sections.length + 1}`)
@@ -81,16 +139,28 @@ export default function ChapterList({ projectId, chapters, chapterId, onSelect, 
   const ungrouped = shown.filter(c => !(c.volume_id && sections.some(s => s.id === c.volume_id)))
 
   function chapterRow(c: Chapter) {
+    const isEmpty = (c.word_count || 0) === 0
     return (
-      <div key={c.id} className={c.id === chapterId ? 'item active' : 'item'}>
+      <div
+        key={c.id}
+        className={c.id === chapterId ? 'item active' : 'item'}
+        onContextMenu={e => { e.preventDefault(); setCtx({ x: e.clientX, y: e.clientY, chapter: c }) }}
+      >
         <span className="item-main" onClick={() => onSelect(c.id)}>
           <span className={'status-dot s-' + c.status} title={c.status} />
           {c.kind === 'front' && <small className="kind-badge">front</small>}
           {c.kind === 'appendix' && <small className="kind-badge">appendix</small>}
+          {c.kind === 'back' && <small className="kind-badge">back</small>}
+          {isEmpty && <small className="empty-badge" title="Empty — may be import loss">Empty</small>}
           {c.title}
           <small>{c.word_count.toLocaleString()}w</small>
         </span>
         <span className="item-actions">
+          {isEmpty && (
+            <button className="mini" disabled={restoring === c.id} onClick={() => restoreChapter(c)} title="Restore this chapter from a JSON export or backup ZIP">
+              {restoring === c.id ? '…' : '⭯ Restore'}
+            </button>
+          )}
           {sections.length > 0 && c.kind !== 'front' && (
             <select
               className="mini vol-select"
@@ -161,6 +231,50 @@ export default function ChapterList({ projectId, chapters, chapterId, onSelect, 
       <div className="legend">
         {CHAPTER_STATUSES.map(s => <span key={s}><span className={'status-dot s-' + s} /> {s}</span>)}
       </div>
+
+      {ctx && (
+        <ContextMenu
+          x={ctx.x}
+          y={ctx.y}
+          items={chapterMenuItems(ctx.chapter)}
+          onClose={() => setCtx(null)}
+        />
+      )}
     </div>
   )
+
+  function chapterMenuItems(c: Chapter): MenuItem[] {
+    const isEmpty = (c.word_count || 0) === 0
+    const items: MenuItem[] = [
+      { header: true, label: c.title },
+      { label: 'Rename', onClick: () => onRename(c.id, c.title) },
+      { label: 'Delete', onClick: () => { if (confirm('Delete "' + c.title + '"? Its text is kept as a version.')) onDelete(c.id) } },
+      { separator: true },
+      {
+        label: 'Move to Volume',
+        submenu: [
+          { label: '— No volume —', onClick: () => assignVolume(c.id, '') },
+          ...sections.map(s => ({ label: s.title, onClick: () => assignVolume(c.id, s.id) })),
+        ],
+      },
+      {
+        label: 'Change Type',
+        submenu: [
+          { label: 'Front Matter (Contents, Prologue, Preface, Copyright)', onClick: () => setKind(c, 'front') },
+          { label: 'Normal Chapter', onClick: () => setKind(c, 'chapter') },
+          { label: 'Appendix', onClick: () => setKind(c, 'appendix') },
+          { label: 'Back Matter (Epilogue, Workbook, References)', onClick: () => setKind(c, 'back') },
+        ],
+      },
+    ]
+    if (isEmpty) {
+      items.push({ separator: true })
+      items.push({
+        label: 'Restore content…',
+        hint: 'from JSON / backup ZIP',
+        onClick: () => restoreChapter(c),
+      })
+    }
+    return items
+  }
 }

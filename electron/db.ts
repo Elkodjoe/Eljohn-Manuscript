@@ -160,9 +160,9 @@ export function getProject(id: string): any {
   const db = openProjectDb(id)
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(id) as any
   if (!project) throw new Error('Project not found: ' + id)
-  // front matter first, then chapters, then appendices; within a group by order_index
+  // front matter first, then chapters, then appendices, then back matter; within a group by order_index
   const chapters = db.prepare(`SELECT * FROM chapters WHERE project_id=?
-    ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 ELSE 2 END, order_index`).all(id)
+    ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 WHEN 'appendix' THEN 2 ELSE 3 END, order_index`).all(id)
   return { project, chapters }
 }
 
@@ -196,7 +196,7 @@ export function getTracker(db: Database.Database, pid: string) {
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(pid) as any
   const history = db.prepare('SELECT date, total_words, written FROM word_history WHERE project_id=? ORDER BY date').all(pid)
   const chapters = db.prepare(`SELECT id,title,status,word_count,order_index,kind,volume_id FROM chapters WHERE project_id=?
-    ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 ELSE 2 END, order_index`).all(pid)
+    ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 WHEN 'appendix' THEN 2 ELSE 3 END, order_index`).all(pid)
   const lastSaved = (db.prepare('SELECT MAX(updated_at) m FROM chapters WHERE project_id=?').get(pid) as any).m
   return { total, history, chapters, lastSaved, wordGoal: project?.word_goal || 50000, dailyGoal: project?.daily_goal || 1000 }
 }

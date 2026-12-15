@@ -276,7 +276,8 @@ export default function App() {
                   onToggleFocus={() => setFocusMode(!focusMode)}
                 />
               ) : (
-                <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll} />
+                <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll}
+                  onJumpToChapter={id => { setChapterId(id); setTab('dashboard') }} />
               )}
             </div>
 
@@ -287,7 +288,8 @@ export default function App() {
                 ))}
               </div>
               <div className="dock-body">
-                {tab === 'dashboard' && <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll} />}
+                {tab === 'dashboard' && <Dashboard project={project} chapters={chapters} activity={activity} onChanged={refreshAll}
+                  onJumpToChapter={id => { setChapterId(id); setTab('dashboard') }} />}
                 {tab === 'tracker' && (
                   <TrackerPanel
                     project={project}

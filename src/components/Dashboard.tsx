@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { Project, Chapter, Activity } from '../types'
+import type { Project, Chapter, Activity, HealthReport } from '../types'
 import { PROJECT_STAGES } from '../types'
 import { api } from '../lib/db'
 
@@ -8,9 +8,10 @@ type Props = {
   chapters: Chapter[]
   activity: Activity[]
   onChanged: () => void
+  onJumpToChapter?: (id: string) => void
 }
 
-export default function Dashboard({ project, chapters, activity, onChanged }: Props) {
+export default function Dashboard({ project, chapters, activity, onChanged, onJumpToChapter }: Props) {
   const [editing, setEditing] = useState(false)
   const [form, setForm] = useState({
     title: project.title, author: project.author || '', subtitle: project.subtitle || '',
@@ -31,6 +32,22 @@ export default function Dashboard({ project, chapters, activity, onChanged }: Pr
   async function setStage(stage: string) {
     await api.updateProject(project.id, { current_stage: stage })
     onChanged()
+  }
+
+  // ---- general tools: empty-chapter flags + project health check ----
+  const emptyChapters = chapters.filter(c => (c.word_count || 0) === 0)
+  const [health, setHealth] = useState<HealthReport | null>(null)
+  const [healthBusy, setHealthBusy] = useState(false)
+
+  async function runHealthCheck() {
+    setHealthBusy(true)
+    try {
+      setHealth(await api.healthCheck(project.id))
+    } catch (err: any) {
+      alert('Health check failed: ' + (err?.message || err))
+    } finally {
+      setHealthBusy(false)
+    }
   }
 
   return (
@@ -63,6 +80,72 @@ export default function Dashboard({ project, chapters, activity, onChanged }: Pr
       <h3>Word goal progress</h3>
       <div className="progress"><div className="progress-fill" style={{ width: pct + '%' }} /></div>
       <p className="muted">{totalWords.toLocaleString()} of {goal.toLocaleString()} words</p>
+
+      {emptyChapters.length > 0 && (
+        <div className="health-warn">
+          <b>{emptyChapters.length} empty chapter{emptyChapters.length === 1 ? '' : 's'} — may be import loss</b>
+          {emptyChapters.map(c => (
+            <div key={c.id} className="file-row">
+              <span
+                className="clickable empty-title"
+                onClick={() => onJumpToChapter?.(c.id)}
+              >{c.title}</span>
+              <small>0w</small>
+            </div>
+          ))}
+          <p className="muted">Open an empty chapter and use its "Restore" button (or right-click it in the chapter list) to recover the text from a JSON export or backup ZIP.</p>
+        </div>
+      )}
+
+      <h3>Project health</h3>
+      <button className="primary" disabled={healthBusy} onClick={runHealthCheck}>
+        {healthBusy ? 'Checking…' : 'Check Project Health'}
+      </button>
+      {health && (
+        <div className="health-report">
+          <div className="muted">Checked {new Date(health.checkedAt).toLocaleString()} — {health.totals.chapters} chapters ({health.totals.numbered} numbered) · {health.totals.words.toLocaleString()} words · front matter {health.totals.front} · appendix {health.totals.appendix} · back matter {health.totals.back}</div>
+          {health.emptyChapters.length > 0 && (
+            <div className="health-warn">
+              <b>Empty chapters ({health.emptyChapters.length})</b>
+              {health.emptyChapters.map(c => (
+                <div key={c.id} className="file-row">
+                  <span className="clickable empty-title" onClick={() => onJumpToChapter?.(c.id)}>{c.title}</span>
+                  <small>0w</small>
+                </div>
+              ))}
+            </div>
+          )}
+          {health.outOfOrder.length > 0 && (
+            <div className="health-warn">
+              <b>Out-of-order chapters ({health.outOfOrder.length})</b>
+              {health.outOfOrder.map(c => (
+                <div key={c.id} className="file-row">
+                  <span className="clickable empty-title" onClick={() => onJumpToChapter?.(c.id)}>{c.title}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {health.duplicates.length > 0 && (
+            <div className="health-warn">
+              <b>Duplicate chapters ({health.duplicates.length} group{health.duplicates.length === 1 ? '' : 's'})</b>
+              {health.duplicates.map(d => (
+                <div key={d.hash} className="file-row">
+                  <span>{d.chapters.map(c => `${c.title} (${c.words.toLocaleString()}w)`).join('  =  ')}</span>
+                </div>
+              ))}
+              <p className="muted">Open the Quality tab to delete one copy — a backup is created first.</p>
+            </div>
+          )}
+          {health.numberingGaps.length > 0 && (
+            <div className="health-warn">
+              <b>Missing chapter numbers: {health.numberingGaps.join(', ')}</b>
+            </div>
+          )}
+          {health.emptyChapters.length === 0 && health.outOfOrder.length === 0 && health.duplicates.length === 0 && health.numberingGaps.length === 0 && (
+            <div className="health-ok">No problems found: no empty chapters, no duplicates, no ordering or numbering gaps.</div>
+          )}
+        </div>
+      )}
 
       <h3>Stage</h3>
       <div className="stages">

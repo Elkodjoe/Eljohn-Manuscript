@@ -19,6 +19,9 @@ export const api = {
   updateChapter: (pid: string, chapterId: string, patch: Record<string, unknown>) => ipc()('chapters:update', pid, chapterId, patch),
   deleteChapter: (pid: string, chapterId: string) => ipc()('chapters:delete', pid, chapterId),
   reorderChapters: (pid: string, ids: string[]) => ipc()('chapters:reorder', pid, ids),
+  // restore a single chapter from a JSON dump or backup ZIP (empty-chapter recovery)
+  restoreChapterFromData: (pid: string, chapterId: string, fileName: string, dataB64: string, pickIndex?: number) =>
+    ipc()('chapters:restoreFromData', pid, chapterId, fileName, dataB64, pickIndex),
   // sections (volumes / parts)
   listSections: (pid: string) => ipc()('sections:list', pid),
   createSection: (pid: string, title: string, kind: string) => ipc()('sections:create', pid, title, kind),
@@ -73,6 +76,7 @@ export const api = {
   // QA / preservation
   qaReport: (pid: string) => ipc()('qa:report', pid),
   findDuplicates: (pid: string) => ipc()('duplicates:find', pid),
+  healthCheck: (pid: string) => ipc()('health:check', pid),
   validateBackup: (zipPath: string) => ipc()('backup:validate', zipPath),
   listExports: (pid: string) => ipc()('exports:list', pid),
   showInFolder: (p: string) => ipc()('shell:showInFolder', p),

@@ -460,7 +460,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     const prev = prevChapterRef.current
     if (prev.id !== chapter.id) {
       if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
-      if (latestHtml.current !== prev.content && saveState !== 'saving') {
+      if (latestHtml.current !== prev.content && saveState !== 'saving' && shouldSaveContent(latestHtml.current, prev.content)) {
         api.updateChapter(project.id, prev.id, { content_md: latestHtml.current }).then(() => onChanged())
       }
     }
@@ -551,8 +551,25 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
     setHistoryTick(t => t + 1)
   }
 
+  // ---------- empty-save guard: never silently save blank over real text ----------
+  const emptyDeclineRef = useRef<string | null>(null)
+  function shouldSaveContent(nextHtml: string, prevContent: string): boolean {
+    const nextPlain = htmlToText(nextHtml).trim()
+    const prevPlain = htmlToText(prevContent || '').trim()
+    if (!nextPlain && prevPlain) {
+      if (emptyDeclineRef.current === nextHtml) return false
+      if (!confirm('This chapter is now empty. Save anyway?\n\nCancel keeps the previous text in the project.')) {
+        emptyDeclineRef.current = nextHtml
+        return false
+      }
+    }
+    emptyDeclineRef.current = null
+    return true
+  }
+
   // ---------- autosave ----------
   const save = useCallback(async () => {
+    if (!shouldSaveContent(latestHtml.current, chapter.content_md)) return
     setSaveState('saving')
     await api.updateChapter(project.id, chapter.id, { content_md: latestHtml.current })
     setSaveState('saved')
@@ -568,7 +585,7 @@ export default function Editor({ project, chapter, projectWords, glossary, onCha
 
   const flushSave = useCallback(() => {
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
-    if (latestHtml.current !== chapter.content_md && saveState !== 'saving') {
+    if (latestHtml.current !== chapter.content_md && saveState !== 'saving' && shouldSaveContent(latestHtml.current, chapter.content_md)) {
       api.updateChapter(project.id, chapter.id, { content_md: latestHtml.current }).then(() => onChanged())
     }
   }, [project.id, chapter.id, chapter.content_md, saveState, onChanged])

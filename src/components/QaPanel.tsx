@@ -18,6 +18,23 @@ export default function QaPanel({ projectId, onChanged, onJumpToChapter }: Props
   }
   useEffect(() => { refresh().catch(e => console.error(e)) }, [projectId])
 
+  // duplicate handling: backup first, then delete the copy the user picked
+  async function deleteDuplicate(chapterId: string, title: string, words: number) {
+    if (!confirm(`Delete "${title}" (${words.toLocaleString()}w)?\n\nA full project backup is created first. The text is also kept as a version.`)) return
+    setBusy('dup-' + chapterId)
+    try {
+      const backupPath = await api.createBackup(projectId, 'before-duplicate-delete')
+      await api.deleteChapter(projectId, chapterId)
+      alert(`Deleted. Backup saved: ${backupPath.split(/[\\/]/).pop()}`)
+      await refresh()
+      onChanged()
+    } catch (err: any) {
+      alert('Delete failed: ' + (err?.message || err))
+    } finally {
+      setBusy('')
+    }
+  }
+
   if (!report) return <div className="panel"><h2>Quality</h2><p className="muted">Computing report...</p></div>
 
   const scoreColor = report.readinessScore >= 80 ? '#2e7d32' : report.readinessScore >= 50 ? '#b26a00' : '#c62828'
@@ -58,6 +75,7 @@ export default function QaPanel({ projectId, onChanged, onJumpToChapter }: Props
         {Object.entries(report.statusCounts).map(([s, n]) => `${s}: ${n}`).join(' · ') || 'no chapters'}
         {report.frontMatterCount > 0 && ` · front matter: ${report.frontMatterCount}`}
         {report.appendixCount > 0 && ` · appendices: ${report.appendixCount}`}
+        {!!report.backMatterCount && ` · back matter: ${report.backMatterCount}`}
       </div>
       {report.perChapter.length > 0 && (
         <div className="qa-chapters">
@@ -75,10 +93,15 @@ export default function QaPanel({ projectId, onChanged, onJumpToChapter }: Props
         ? <div className="muted">No byte-identical chapters detected.</div>
         : report.duplicates.map(d => (
           <div key={d.hash} className="note">
-            <p><b>Duplicate group {d.hash}</b> — {d.chapters.length} chapters share identical text:</p>
+            <p><b>Duplicate group</b> — {d.chapters.length} chapters share identical text. Delete the copy you do not want to keep:</p>
             {d.chapters.map(c => (
               <div key={c.id} className="file-row">
-                <span className="clickable" onClick={() => onJumpToChapter(c.id)}>{c.title}</span>
+                <span className="clickable" onClick={() => onJumpToChapter(c.id)}>{c.title} <small>({c.words.toLocaleString()}w)</small></span>
+                <button
+                  className="mini"
+                  disabled={busy !== ''}
+                  onClick={() => deleteDuplicate(c.id, c.title, c.words)}
+                >{busy === 'dup-' + c.id ? 'Deleting…' : 'Delete this copy'}</button>
               </div>
             ))}
           </div>

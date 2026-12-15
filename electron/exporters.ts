@@ -8,7 +8,7 @@ import { parse, HTMLElement as PElement } from 'node-html-parser'
 import AdmZip from 'adm-zip'
 import fs from 'fs'
 import path from 'path'
-import { openProjectDb, projectDir, getProject, BACKUPS_DIR, ensureDirs, nowIso, slugify } from './db'
+import { openProjectDb, projectDir, getProject, BACKUPS_DIR, ensureDirs, nowIso, slugify, uid, countWords, recordWordHistory, logActivity } from './db'
 import { PAGE_SIZES } from './pageSetup'
 
 // ---------- shared ----------
@@ -753,22 +753,118 @@ export function chapterDisplayNumbers(project: any, chapters: any[]): { id: stri
 
 // ---------- duplicate chapter detection ----------
 
-export function findDuplicates(pid: string): { hash: string; chapters: { id: string; title: string }[] }[] {
+export function findDuplicates(pid: string): { hash: string; chapters: { id: string; title: string; words: number }[] }[] {
   const crypto = require('crypto') as typeof import('crypto')
   const db = openProjectDb(pid)
-  const rows = db.prepare('SELECT id, title, content_md FROM chapters WHERE project_id=?').all(pid) as any[]
-  const groups = new Map<string, { id: string; title: string }[]>()
+  const rows = db.prepare('SELECT id, title, content_md, word_count FROM chapters WHERE project_id=?').all(pid) as any[]
+  const groups = new Map<string, { id: string; title: string; words: number }[]>()
   for (const r of rows) {
     const text = (r.content_md || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
     if (!text) continue
     const h = crypto.createHash('sha256').update(text).digest('hex')
     const arr = groups.get(h) || []
-    arr.push({ id: r.id, title: r.title })
+    arr.push({ id: r.id, title: r.title, words: r.word_count || 0 })
     groups.set(h, arr)
   }
   return Array.from(groups.entries())
     .filter(([, chs]) => chs.length > 1)
     .map(([hash, chs]) => ({ hash: hash.slice(0, 12), chapters: chs }))
+}
+
+// ---------- project health check (general, works for any book) ----------
+
+export function buildHealthReport(pid: string) {
+  const { project, chapters } = getProject(pid)
+
+  const emptyChapters = chapters
+    .filter((c: any) => (c.word_count || 0) === 0)
+    .map((c: any) => ({ id: c.id, title: c.title, kind: c.kind || 'chapter' }))
+
+  // ordering problems: within the same kind group, order_index ties mean broken ordering
+  const outOfOrder: { id: string; title: string }[] = []
+  let lastKind = ''
+  let lastIndex = -1
+  for (const c of chapters as any[]) {
+    const kind = c.kind || 'chapter'
+    if (kind !== lastKind) { lastKind = kind; lastIndex = (c.order_index ?? 0) - 1 }
+    if ((c.order_index ?? 0) <= lastIndex) {
+      outOfOrder.push({ id: c.id, title: c.title })
+    }
+    lastIndex = c.order_index ?? 0
+  }
+
+  const duplicates = findDuplicates(pid)
+
+  // numbering gaps: numbered chapters should form 1..N without holes
+  const numbered = chapterDisplayNumbers(project, chapters)
+    .filter((x: any) => x.number != null)
+    .map((x: any) => x.number as number)
+  const numberingGaps: number[] = []
+  if (numbered.length > 0) {
+    const max = Math.max(...numbered)
+    const seen = new Set(numbered)
+    for (let n = 1; n <= max; n++) if (!seen.has(n)) numberingGaps.push(n)
+  }
+
+  const totalWords = chapters.reduce((s: number, c: any) => s + (c.word_count || 0), 0)
+  return {
+    emptyChapters,
+    outOfOrder,
+    duplicates,
+    numberingGaps,
+    totals: {
+      chapters: chapters.length,
+      words: totalWords,
+      front: chapters.filter((c: any) => c.kind === 'front').length,
+      appendix: chapters.filter((c: any) => c.kind === 'appendix').length,
+      back: chapters.filter((c: any) => c.kind === 'back').length,
+      numbered: numbered.length,
+    },
+    checkedAt: nowIso(),
+  }
+}
+
+// ---------- empty-chapter recovery: restore ONE chapter from a JSON dump or backup ZIP ----------
+
+export function restoreChapterFromBuffer(pid: string, chapterId: string, fileName: string, buf: Buffer, pickIndex?: number): any {
+  let payload: any
+  if ((fileName || '').toLowerCase().endsWith('.zip')) {
+    const AdmZip = require('adm-zip') as typeof import('adm-zip')
+    const zip = new AdmZip(buf)
+    const dumpEntry = zip.getEntry('dump.json')
+    if (!dumpEntry) throw new Error('This ZIP has no dump.json — not an Eljohn backup.')
+    payload = JSON.parse(dumpEntry.getData().toString('utf8'))
+  } else {
+    payload = JSON.parse(buf.toString('utf8'))
+  }
+
+  // accept the import format {chapters:[...]} and the full-dump format (chapters table rows)
+  const rows: any[] = Array.isArray(payload?.chapters) ? payload.chapters : []
+  if (rows.length === 0) throw new Error('This file has no chapters to restore from.')
+  const candidates = rows.map((r, i) => ({ index: i, title: r.title || `Untitled ${i + 1}`, words: countWords(r.content_md || r.content || '') }))
+
+  const db = openProjectDb(pid)
+  const target = db.prepare('SELECT * FROM chapters WHERE id=? AND project_id=?').get(chapterId, pid) as any
+  if (!target) throw new Error('Chapter not found in this project')
+
+  let picked: any = null
+  if (typeof pickIndex === 'number' && pickIndex >= 0 && pickIndex < rows.length) {
+    picked = rows[pickIndex]
+  } else {
+    const norm = (s: string) => (s || '').trim().toLowerCase().replace(/\s+/g, ' ')
+    picked = rows.find(r => norm(r.title) === norm(target.title)) || null
+  }
+  if (!picked) return { matched: false, candidates, targetTitle: target.title }
+
+  const content = picked.content_md || picked.content || ''
+  // version protection: keep current content before overwriting
+  db.prepare('INSERT INTO versions(id,chapter_id,content_md,created_at,label) VALUES(?,?,?,?,?)')
+    .run(uid(), chapterId, target.content_md || '', nowIso(), 'Before restore from file: ' + (fileName || 'unknown'))
+  db.prepare('UPDATE chapters SET content_md=?, word_count=?, updated_at=? WHERE id=?')
+    .run(content, countWords(content), nowIso(), chapterId)
+  recordWordHistory(db, pid)
+  logActivity(db, pid, `Restored "${target.title}" from ${fileName} (${countWords(content)} words)`)
+  return { matched: true, title: target.title, words: countWords(content) }
 }
 
 // ---------- QA report (fully offline, computed from the project DB) ----------
@@ -856,6 +952,7 @@ export function buildQaReport(pid: string): any {
     chapterCount: chapters.length,
     frontMatterCount: chapters.filter((c: any) => c.kind === 'front').length,
     appendixCount: chapters.filter((c: any) => c.kind === 'appendix').length,
+    backMatterCount: chapters.filter((c: any) => c.kind === 'back').length,
     statusCounts,
     perChapter,
     repeatedPhrases: repeated,

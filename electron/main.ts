@@ -10,7 +10,7 @@ import {
 import {
   buildDocx, buildPrintHtml, bookToMarkdown, buildJsonDump,
   createBackup, listBackups, restoreBackup, pruneBackups,
-  chapterDisplayNumbers, findDuplicates, buildQaReport, validateBackup, buildTxt,
+  chapterDisplayNumbers, findDuplicates, buildQaReport, validateBackup, buildTxt, buildHealthReport, restoreChapterFromBuffer,
 } from './exporters'
 import { buildEpub } from './epub'
 
@@ -196,7 +196,7 @@ ipcMain.handle('chapters:create', (_e, pid: string, title: string, kind?: string
   const d = db(pid)
   const max = d.prepare('SELECT COALESCE(MAX(order_index),-1) m FROM chapters WHERE project_id=?').get(pid) as any
   const id = uid()
-  const chKind = kind === 'front' || kind === 'appendix' ? kind : 'chapter'
+  const chKind = kind === 'front' || kind === 'appendix' || kind === 'back' ? kind : 'chapter'
   d.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at,kind,volume_id)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, pid, title || `Chapter ${(max.m as number) + 2}`, (max.m as number) + 1,
     content || '', countWords(content || ''), 'draft', nowIso(), nowIso(), chKind, volumeId || '')
@@ -256,6 +256,13 @@ ipcMain.handle('chapters:reorder', (_e, pid: string, ids: string[]) => {
   })
   tx()
   return d.prepare('SELECT * FROM chapters WHERE project_id=? ORDER BY order_index').all(pid)
+})
+
+// ---------- empty-chapter recovery: restore ONE chapter from a JSON dump or backup ZIP ----------
+
+ipcMain.handle('chapters:restoreFromData', (_e, pid: string, chapterId: string, fileName: string, dataB64: string, pickIndex?: number) => {
+  const buf = Buffer.from(dataB64, 'base64')
+  return restoreChapterFromBuffer(pid, chapterId, fileName, buf, pickIndex)
 })
 
 // ---------- sections (volumes / parts) ----------
@@ -677,6 +684,7 @@ ipcMain.handle('export:txt', (_e, pid: string) => {
 // ---------- QA + duplicate detection ----------
 
 ipcMain.handle('qa:report', (_e, pid: string) => buildQaReport(pid))
+ipcMain.handle('health:check', (_e, pid: string) => buildHealthReport(pid))
 ipcMain.handle('duplicates:find', (_e, pid: string) => findDuplicates(pid))
 ipcMain.handle('numbers:preview', (_e, pid: string) => {
   const { project, chapters } = getProject(pid)
