@@ -9,7 +9,22 @@ export type Project = {
 export type Chapter = {
   id: string; project_id: string; title: string; order_index: number;
   content_md: string; word_count: number; status: string; created_at: string; updated_at: string;
+  kind?: string; volume_id?: string;
 }
+export type Section = { id: string; project_id: string; title: string; kind: string; order_index: number; created_at: string }
+export type QaReport = {
+  totalWords: number; readingMinutes: number; readingLevel: number;
+  chapterCount: number; frontMatterCount: number; appendixCount: number;
+  statusCounts: Record<string, number>;
+  perChapter: { id: string; title: string; status: string; kind: string; words: number; readingMinutes: number; sentences: number }[];
+  repeatedPhrases: { phrase: string; count: number }[];
+  unresolvedComments: number;
+  duplicates: { hash: string; chapters: { id: string; title: string }[] }[];
+  readinessScore: number;
+  readinessChecks: { label: string; pass: boolean }[];
+  numbers: { id: string; number: number | null; label: string }[];
+}
+export type BackupValidation = { ok: boolean; checked: number; errors: string[]; hasManifest: boolean }
 export type Version = { id: string; chapter_id: string; content_md: string; created_at: string; label: string }
 export type ResearchNote = { id: string; project_id: string; title: string; content: string; source: string; tags: string; linked_chapter: string | null; created_at: string }
 export type GlossaryTerm = { id: string; project_id: string; term: string; definition: string }

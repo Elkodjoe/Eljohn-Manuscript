@@ -10,7 +10,9 @@ import {
 import {
   buildDocx, buildPrintHtml, bookToMarkdown, buildJsonDump,
   createBackup, listBackups, restoreBackup, pruneBackups,
+  chapterDisplayNumbers, findDuplicates, buildQaReport, validateBackup, buildTxt,
 } from './exporters'
+import { buildEpub } from './epub'
 
 let win: BrowserWindow | null = null
 let lastOpenProjectId: string | null = null
@@ -190,13 +192,15 @@ ipcMain.handle('projects:rootPath', () => ROOT)
 
 // ---------- chapters ----------
 
-ipcMain.handle('chapters:create', (_e, pid: string, title: string) => {
+ipcMain.handle('chapters:create', (_e, pid: string, title: string, kind?: string, volumeId?: string, content?: string) => {
   const d = db(pid)
   const max = d.prepare('SELECT COALESCE(MAX(order_index),-1) m FROM chapters WHERE project_id=?').get(pid) as any
   const id = uid()
-  d.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?)`).run(id, pid, title || `Chapter ${(max.m as number) + 2}`, (max.m as number) + 1, '', 0, 'draft', nowIso(), nowIso())
-  logActivity(d, pid, 'Chapter added: ' + (title || ''))
+  const chKind = kind === 'front' || kind === 'appendix' ? kind : 'chapter'
+  d.prepare(`INSERT INTO chapters(id,project_id,title,order_index,content_md,word_count,status,created_at,updated_at,kind,volume_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(id, pid, title || `Chapter ${(max.m as number) + 2}`, (max.m as number) + 1,
+    content || '', countWords(content || ''), 'draft', nowIso(), nowIso(), chKind, volumeId || '')
+  logActivity(d, pid, (chKind === 'chapter' ? 'Chapter added: ' : chKind + ' added: ') + (title || ''))
   return d.prepare('SELECT * FROM chapters WHERE id=?').get(id)
 })
 
@@ -218,7 +222,7 @@ ipcMain.handle('chapters:update', (_e, pid: string, chapterId: string, patch: an
     }
     sets.push('content_md=?', 'word_count=?')
     vals.push(patch.content_md, countWords(patch.content_md))
-  }  for (const k of ['title', 'status']) {
+  }  for (const k of ['title', 'status', 'kind', 'volume_id']) {
     if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]) }
   }
   if (sets.length) {
@@ -252,6 +256,46 @@ ipcMain.handle('chapters:reorder', (_e, pid: string, ids: string[]) => {
   })
   tx()
   return d.prepare('SELECT * FROM chapters WHERE project_id=? ORDER BY order_index').all(pid)
+})
+
+// ---------- sections (volumes / parts) ----------
+
+ipcMain.handle('sections:list', (_e, pid: string) =>
+  db(pid).prepare('SELECT * FROM sections WHERE project_id=? ORDER BY order_index').all(pid))
+
+ipcMain.handle('sections:create', (_e, pid: string, title: string, kind: string) => {
+  const d = db(pid)
+  const max = d.prepare('SELECT COALESCE(MAX(order_index),-1) m FROM sections WHERE project_id=?').get(pid) as any
+  const id = uid()
+  d.prepare('INSERT INTO sections(id,project_id,title,kind,order_index,created_at) VALUES(?,?,?,?,?,?)')
+    .run(id, pid, title || 'Volume', kind === 'part' ? 'part' : 'volume', (max.m as number) + 1, nowIso())
+  logActivity(d, pid, (kind === 'part' ? 'Part' : 'Volume') + ' added: ' + (title || ''))
+  return d.prepare('SELECT * FROM sections WHERE id=?').get(id)
+})
+
+ipcMain.handle('sections:update', (_e, pid: string, sectionId: string, patch: any) => {
+  const d = db(pid)
+  const sets: string[] = []
+  const vals: any[] = []
+  for (const k of ['title', 'order_index']) {
+    if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]) }
+  }
+  if (sets.length) d.prepare(`UPDATE sections SET ${sets.join(', ')} WHERE id=?`).run(...vals, sectionId)
+  return d.prepare('SELECT * FROM sections WHERE id=?').get(sectionId)
+})
+
+ipcMain.handle('sections:delete', (_e, pid: string, sectionId: string) => {
+  const d = db(pid)
+  d.prepare('UPDATE chapters SET volume_id=? WHERE volume_id=?').run('', sectionId)
+  d.prepare('DELETE FROM sections WHERE id=?').run(sectionId)
+  return true
+})
+
+ipcMain.handle('sections:reorder', (_e, pid: string, ids: string[]) => {
+  const d = db(pid)
+  const stmt = d.prepare('UPDATE sections SET order_index=? WHERE id=?')
+  d.transaction(() => { ids.forEach((id, i) => stmt.run(i, id)) })()
+  return d.prepare('SELECT * FROM sections WHERE project_id=? ORDER BY order_index').all(pid)
 })
 
 // ---------- versions ----------
@@ -468,8 +512,10 @@ ipcMain.handle('backup:delete', (_e, backupPath: string) => {
 
 ipcMain.handle('backup:restore', (_e, zipPath: string) => {
   const r = restoreBackup(zipPath)
-  return getProject(r.projectId)
+  return { ...getProject(r.projectId), validation: r.validation }
 })
+
+ipcMain.handle('backup:validate', (_e, zipPath: string) => validateBackup(zipPath))
 
 // ---------- exports ----------
 
@@ -591,6 +637,50 @@ ipcMain.handle('export:markdown', (_e, pid: string, saveAs: boolean) => {
   fs.writeFileSync(target, md, 'utf8')
   logActivity(db(pid), pid, 'Markdown exported')
   return target
+})
+
+// ---------- EPUB / HTML / TXT exports ----------
+
+function exportsDir(pid: string): string {
+  const dir = path.join(projectDir(pid), 'exports')
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+ipcMain.handle('export:epub', (_e, pid: string) => {
+  const { project } = getProject(pid)
+  const { buffer, report } = buildEpub(pid)
+  const target = path.join(exportsDir(pid), slugSafe(project.title) + '.epub')
+  fs.writeFileSync(target, buffer)
+  logActivity(db(pid), pid, 'EPUB exported')
+  return { target, report }
+})
+
+ipcMain.handle('export:html', (_e, pid: string) => {
+  const { project } = getProject(pid)
+  const html = buildPrintHtml(pid, null)
+  const target = path.join(exportsDir(pid), slugSafe(project.title) + '.html')
+  fs.writeFileSync(target, html, 'utf8')
+  logActivity(db(pid), pid, 'HTML exported')
+  return target
+})
+
+ipcMain.handle('export:txt', (_e, pid: string) => {
+  const { project } = getProject(pid)
+  const txt = buildTxt(pid)
+  const target = path.join(exportsDir(pid), slugSafe(project.title) + '.txt')
+  fs.writeFileSync(target, txt, 'utf8')
+  logActivity(db(pid), pid, 'TXT exported')
+  return target
+})
+
+// ---------- QA + duplicate detection ----------
+
+ipcMain.handle('qa:report', (_e, pid: string) => buildQaReport(pid))
+ipcMain.handle('duplicates:find', (_e, pid: string) => findDuplicates(pid))
+ipcMain.handle('numbers:preview', (_e, pid: string) => {
+  const { project, chapters } = getProject(pid)
+  return chapterDisplayNumbers(project, chapters)
 })
 
 ipcMain.handle('export:json', (_e, pid: string) => {

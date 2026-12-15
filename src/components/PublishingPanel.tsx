@@ -55,6 +55,19 @@ export default function PublishingPanel({ project, chapters, backups, exports: e
     }
   }
 
+  async function doEpub() {
+    setBusy('epub')
+    try {
+      const r: any = await api.exportEpub(project.id)
+      const warnings = (r.report?.warnings || []).length
+      alert(`Exported EPUB: ${r.target}\n\nFiles: ${r.report.files.length} · chapters: ${r.report.chapterCount} · images: ${r.report.imageCount}`
+        + (warnings ? `\n\nWarnings:\n- ${r.report.warnings.join('\n- ')}` : '\n\nStructure validation: mimetype, container.xml, content.opf, nav.xhtml, toc.ncx all present.'))
+      onRefreshArtifacts()
+    } catch (err: any) {
+      alert('EPUB export failed: ' + (err?.message || err))
+    } finally { setBusy('') }
+  }
+
   const allChaptersFinal = chapters.length > 0 && chapters.every(c => c.status === 'final')
   const checklist: { key: string; label: string; done: boolean }[] = [
     { key: 'check_cover', label: 'Cover designed', done: !!project.check_cover },
@@ -92,11 +105,15 @@ export default function PublishingPanel({ project, chapters, backups, exports: e
   }
 
   async function restore(b: BackupInfo) {
-    if (!confirm('Restore "' + b.file + '"? It will be added as a NEW project copy (nothing is overwritten).')) return
+    if (!confirm('Restore "' + b.file + '"? It will be added as a NEW project copy (nothing is overwritten). Checksums are verified automatically.')) return
     setBusy('restore')
     try {
       const r = await api.restoreBackup(b.path)
-      alert('Restored as project: ' + r.project.title)
+      const v = (r as any).validation
+      const note = v && v.hasManifest
+        ? v.ok ? `\n\nIntegrity verified: ${v.checked} file(s), all checksums match.` : `\n\nWARNING: ${v.errors.join('; ')}`
+        : ''
+      alert('Restored as project: ' + r.project.title + note)
       onChanged()
     } catch (err: any) {
       alert('Restore failed: ' + (err?.message || err))
@@ -120,10 +137,15 @@ export default function PublishingPanel({ project, chapters, backups, exports: e
         <button disabled={busy !== ''} onClick={() => runExport('pdf', () => api.exportPdf(project.id, true))}>
           {busy === 'pdf' ? 'Working...' : 'Whole book → PDF'}
         </button>
+        <button disabled={busy !== ''} onClick={doEpub}>
+          {busy === 'epub' ? 'Working...' : 'Whole book → EPUB 3'}
+        </button>
+        <button disabled={busy !== ''} onClick={() => runExport('html', () => api.exportHtml(project.id))}>Whole book → HTML</button>
+        <button disabled={busy !== ''} onClick={() => runExport('txt', () => api.exportTxt(project.id))}>Whole book → TXT</button>
         <button disabled={busy !== ''} onClick={() => runExport('md', () => api.exportMarkdown(project.id))}>Whole book → Markdown</button>
         <button disabled={busy !== ''} onClick={() => runExport('json', () => api.exportJson(project.id))}>Project → JSON (full dump)</button>
       </div>
-      <p className="muted">DOCX: Georgia 12pt, Title 22pt bold centered, H1 18pt bold, H2 14pt bold, 1.4 spacing. PDF: serif 12pt, 1.4 spacing, title page.</p>
+      <p className="muted">EPUB 3: XHTML chapters, nav + NCX TOC, data-URI images embedded, structure-checked on export. HTML/TXT: plain exports, formatting simplified.</p>
 
       <h3>Import JSON into this project</h3>
       {importReport && <div className="note"><p>{importReport}</p></div>}
@@ -153,6 +175,32 @@ export default function PublishingPanel({ project, chapters, backups, exports: e
         <div><small>Author</small><div>{project.author || '—'}</div></div>
         <div><small>ISBN</small><div>{project.isbn || '—'}</div></div>
         <div><small>Copyright</small><div>{project.copyright || '—'}</div></div>
+      </div>
+      <div className="form-grid">
+        <label>Language (EPUB metadata)
+          <select
+            value={(project as any).language || 'en'}
+            onChange={e => api.updateProject(project.id, { language: e.target.value }).then(onChanged)}
+          >
+            <option value="en">English</option>
+            <option value="fr">French</option>
+            <option value="es">Spanish</option>
+            <option value="de">German</option>
+            <option value="pt">Portuguese</option>
+            <option value="it">Italian</option>
+            <option value="sw">Swahili</option>
+            <option value="ar">Arabic</option>
+            <option value="zh">Chinese</option>
+          </select>
+        </label>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={!!(project as any).numbering_restart}
+            onChange={e => api.updateProject(project.id, { numbering_restart: e.target.checked ? 1 : 0 }).then(onChanged)}
+          />
+          Restart chapter numbering each volume
+        </label>
       </div>
 
       <h3>Publishing checklist</h3>

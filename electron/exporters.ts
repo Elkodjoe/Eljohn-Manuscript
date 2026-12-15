@@ -547,7 +547,7 @@ function legacyMarkdownParagraphs(md: string): Paragraph[] {
   return out
 }
 
-function stripInlineMd(s: string): string {
+export function stripInlineMd(s: string): string {
   return s.replace(/\*\*(.+?)\*\*/g, '$1').replace(/\*(.+?)\*/g, '$1').replace(/~~(.+?)~~/g, '$1')
     .replace(/`(.+?)`/g, '$1').replace(/<u>(.+?)<\/u>/g, '$1')
     .replace(/<div align="(left|center|right)">\n?([\s\S]*?)\n?<\/div>/g, '$2')
@@ -642,12 +642,39 @@ export function createBackup(pid: string, label: string | null): string {
   const dir = projectDir(pid)
   zip.addLocalFolder(dir, 'project')
   zip.addFile('dump.json', Buffer.from(buildJsonDump(pid), 'utf8'))
+  // preservation manifest: SHA-256 of every archived file
+  const manifest: Record<string, string> = {}
+  const crypto = require('crypto') as typeof import('crypto')
+  for (const entry of zip.getEntries()) {
+    if (entry.isDirectory) continue
+    manifest[entry.entryName] = crypto.createHash('sha256').update(entry.getData()).digest('hex')
+  }
+  zip.addFile('manifest.json', Buffer.from(JSON.stringify({ format: 'eljohn-backup-manifest-v1', files: manifest }, null, 2), 'utf8'))
   const stamp = nowIso().replace(/[:.]/g, '-')
   const name = `${slugify(project.title)}-${label ? slugify(label) + '-' : ''}${stamp}.zip`
   const out = path.join(BACKUPS_DIR, name)
   zip.writeZip(out)
   pruneBackups(20)
   return out
+}
+
+/** Verify every checksum in a backup's manifest without restoring. */
+export function validateBackup(zipPath: string): { ok: boolean; checked: number; errors: string[]; hasManifest: boolean } {
+  const zip = new AdmZip(zipPath)
+  const entry = zip.getEntry('manifest.json')
+  if (!entry) return { ok: true, checked: 0, errors: [], hasManifest: false }
+  const crypto = require('crypto') as typeof import('crypto')
+  const manifest = JSON.parse(entry.getData().toString('utf8')) as { files: Record<string, string> }
+  const errors: string[] = []
+  let checked = 0
+  for (const [name, expected] of Object.entries(manifest.files)) {
+    const e = zip.getEntry(name)
+    if (!e) { errors.push('missing from archive: ' + name); continue }
+    const actual = crypto.createHash('sha256').update(e.getData()).digest('hex')
+    if (actual !== expected) errors.push('checksum mismatch: ' + name)
+    checked++
+  }
+  return { ok: errors.length === 0, checked, errors, hasManifest: true }
 }
 
 export function listBackups(): any[] {
@@ -665,7 +692,11 @@ export function pruneBackups(keep: number) {
   }
 }
 
-export function restoreBackup(zipPath: string): { projectId: string; title: string } {
+export function restoreBackup(zipPath: string): { projectId: string; title: string; validation: { ok: boolean; checked: number; errors: string[]; hasManifest: boolean } } {
+  const validation = validateBackup(zipPath)
+  if (validation.hasManifest && !validation.ok) {
+    throw new Error('Backup failed integrity check — file(s) altered or corrupt:\n' + validation.errors.join('\n'))
+  }
   const zip = new AdmZip(zipPath)
   const dumpEntry = zip.getEntry('dump.json')
   if (!dumpEntry) throw new Error('Not an Eljohn backup ZIP (missing dump.json)')
@@ -696,9 +727,157 @@ export function restoreBackup(zipPath: string): { projectId: string; title: stri
   db.prepare('UPDATE activity SET project_id=?').run(newId)
   db.prepare('UPDATE projects SET id=?').run(newId)
   db.close()
-  return { projectId: newId, title: meta.title }
+  return { projectId: newId, title: meta.title, validation }
 }
 
 // keep tree-shaking honest: countWords re-export for main.ts
 export { stripTagsForCount as htmlWordCount }
 export { convertInchesToTwip }
+
+// ---------- manuscript numbering (front matter excluded, optional per-volume restart) ----------
+
+export function chapterDisplayNumbers(project: any, chapters: any[]): { id: string; number: number | null; label: string }[] {
+  const out: { id: string; number: number | null; label: string }[] = []
+  let n = 0
+  let lastVolume: string | null = null
+  for (const c of chapters) {
+    if (c.kind === 'front') { out.push({ id: c.id, number: null, label: c.title }); continue }
+    if (c.kind !== 'chapter') { out.push({ id: c.id, number: null, label: c.title }); continue }
+    if (project.numbering_restart && c.volume_id && c.volume_id !== lastVolume) n = 0
+    lastVolume = c.volume_id || null
+    n++
+    out.push({ id: c.id, number: n, label: `Chapter ${n}` })
+  }
+  return out
+}
+
+// ---------- duplicate chapter detection ----------
+
+export function findDuplicates(pid: string): { hash: string; chapters: { id: string; title: string }[] }[] {
+  const crypto = require('crypto') as typeof import('crypto')
+  const db = openProjectDb(pid)
+  const rows = db.prepare('SELECT id, title, content_md FROM chapters WHERE project_id=?').all(pid) as any[]
+  const groups = new Map<string, { id: string; title: string }[]>()
+  for (const r of rows) {
+    const text = (r.content_md || '').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+    if (!text) continue
+    const h = crypto.createHash('sha256').update(text).digest('hex')
+    const arr = groups.get(h) || []
+    arr.push({ id: r.id, title: r.title })
+    groups.set(h, arr)
+  }
+  return Array.from(groups.entries())
+    .filter(([, chs]) => chs.length > 1)
+    .map(([hash, chs]) => ({ hash: hash.slice(0, 12), chapters: chs }))
+}
+
+// ---------- QA report (fully offline, computed from the project DB) ----------
+
+function plainText(html: string): string {
+  return (html || '')
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function syllables(word: string): number {
+  const w = word.toLowerCase().replace(/[^a-z]/g, '')
+  if (!w) return 0
+  const groups = w.replace(/e$/, '').match(/[aeiouy]+/g)
+  return Math.max(1, groups ? groups.length : 1)
+}
+
+export function buildQaReport(pid: string): any {
+  const { project, chapters } = getProject(pid)
+  const db = openProjectDb(pid)
+  const numbers = chapterDisplayNumbers(project, chapters)
+
+  const perChapter = chapters.map((c: any) => {
+    const words = c.word_count || 0
+    const text = plainText(c.content_md || '')
+    const sentences = Math.max(1, (text.match(/[.!?]+(\s|$)/g) || []).length)
+    return { id: c.id, title: c.title, status: c.status, kind: c.kind || 'chapter', words, readingMinutes: Math.max(1, Math.round(words / 200)), sentences }
+  })
+  const totalWords = perChapter.reduce((s: number, c: { words: number }) => s + c.words, 0)
+
+  // reading level: Flesch-Kincaid over the whole book plain text
+  const fullText = chapters.map((c: any) => plainText(c.content_md || '')).join(' ')
+  const words = fullText.split(/\s+/).filter(Boolean)
+  const sentences = Math.max(1, (fullText.match(/[.!?]+(\s|$)/g) || []).length)
+  const syl = words.reduce((s: number, w: string) => s + syllables(w), 0)
+  const fk = words.length && sentences
+    ? 0.39 * (words.length / sentences) + 11.8 * (syl / words.length) - 15.59
+    : 0
+
+  // repeated phrases: top 4-grams across the book
+  const stop = new Set('the a an and or but of to in on at for with by from as is are was were be been it its this that these those i you he she we they not no so if then than'.split(' '))
+  const grams = new Map<string, number>()
+  for (let i = 0; i + 4 <= words.length; i++) {
+    const g = words.slice(i, i + 4)
+    if (g.some((w: string) => stop.has(w.replace(/[^a-z']/gi, '').toLowerCase()))) continue
+    const key = g.join(' ').toLowerCase()
+    grams.set(key, (grams.get(key) || 0) + 1)
+  }
+  const repeated = Array.from(grams.entries()).filter(([, c]) => c >= 3)
+    .sort((a, b) => b[1] - a[1]).slice(0, 20).map(([phrase, count]) => ({ phrase, count }))
+
+  const unresolvedComments = (db.prepare('SELECT COUNT(*) n FROM comments WHERE resolved=0').get() as any).n
+  const duplicates = findDuplicates(pid)
+  const statusCounts: Record<string, number> = {}
+  for (const c of perChapter) statusCounts[c.status] = (statusCounts[c.status] || 0) + 1
+
+  // publication readiness score 0-100
+  let score = 0
+  const checklist: { label: string; pass: boolean }[] = []
+  const hasChapters = chapters.length > 0
+  const allFinal = hasChapters && chapters.every((c: any) => c.status === 'final')
+  const noUnresolved = unresolvedComments === 0
+  const noDups = duplicates.length === 0
+  const hasMeta = !!(project.title && project.author)
+  const hasIsbn = !!project.isbn
+  const checks = [
+    { label: 'Title and author set', pass: hasMeta, weight: 15 },
+    { label: 'Has chapters', pass: hasChapters, weight: 10 },
+    { label: 'All chapters final', pass: allFinal, weight: 30 },
+    { label: 'No unresolved comments', pass: noUnresolved, weight: 10 },
+    { label: 'No duplicate chapters', pass: noDups, weight: 10 },
+    { label: 'No repeated over-used phrases (4+ times)', pass: !repeated.some(r => r.count >= 4), weight: 5 },
+    { label: 'ISBN recorded', pass: hasIsbn, weight: 10 },
+    { label: 'Publishing checklist done', pass: !!(project.check_cover && project.check_title && project.check_chapters && project.check_proofed), weight: 10 },
+  ]
+  for (const c of checks) { if (c.pass) score += c.weight; checklist.push({ label: c.label, pass: c.pass }) }
+
+  return {
+    totalWords,
+    readingMinutes: Math.max(1, Math.round(totalWords / 200)),
+    readingLevel: Math.round(fk * 10) / 10,
+    chapterCount: chapters.length,
+    frontMatterCount: chapters.filter((c: any) => c.kind === 'front').length,
+    appendixCount: chapters.filter((c: any) => c.kind === 'appendix').length,
+    statusCounts,
+    perChapter,
+    repeatedPhrases: repeated,
+    unresolvedComments,
+    duplicates,
+    readinessScore: score,
+    readinessChecks: checklist,
+    numbers,
+  }
+}
+
+// ---------- plain-text export (formatting removed, honest) ----------
+
+export function buildTxt(pid: string): string {
+  const { project, chapters } = getBook(pid)
+  const md = bookToMarkdown(project, chapters)
+  return md
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/_([^_]+)_/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\(([^)]*)\)/g, '$1 ($2)')
+}

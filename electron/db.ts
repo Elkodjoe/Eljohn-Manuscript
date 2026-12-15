@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS word_history(
   project_id TEXT, date TEXT, total_words INTEGER, written INTEGER,
   PRIMARY KEY(project_id, date)
 );
+CREATE TABLE IF NOT EXISTS sections(
+  id TEXT PRIMARY KEY, project_id TEXT, title TEXT, kind TEXT,
+  order_index INTEGER, created_at TEXT
+);
 `
 
 const dbs = new Map<string, Database.Database>()
@@ -86,6 +90,11 @@ export function openProjectDb(id: string, title?: string): Database.Database {
   try { db.exec('ALTER TABLE projects ADD COLUMN daily_goal INTEGER DEFAULT 1000') } catch { /* exists */ }
   // migration: per-project page layout settings (page size, margins, orientation, columns, headers)
   try { db.exec("ALTER TABLE projects ADD COLUMN page_settings TEXT DEFAULT ''") } catch { /* exists */ }
+  // migration: manuscript hierarchy — volumes, chapter kinds, numbering behaviour, language
+  try { db.exec("ALTER TABLE chapters ADD COLUMN volume_id TEXT DEFAULT ''") } catch { /* exists */ }
+  try { db.exec("ALTER TABLE chapters ADD COLUMN kind TEXT DEFAULT 'chapter'") } catch { /* exists */ }
+  try { db.exec('ALTER TABLE projects ADD COLUMN numbering_restart INTEGER DEFAULT 0') } catch { /* exists */ }
+  try { db.exec("ALTER TABLE projects ADD COLUMN language TEXT DEFAULT 'en'") } catch { /* exists */ }
   dbs.set(id, db)
   return db
 }
@@ -151,7 +160,9 @@ export function getProject(id: string): any {
   const db = openProjectDb(id)
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(id) as any
   if (!project) throw new Error('Project not found: ' + id)
-  const chapters = db.prepare('SELECT * FROM chapters WHERE project_id=? ORDER BY order_index').all(id)
+  // front matter first, then chapters, then appendices; within a group by order_index
+  const chapters = db.prepare(`SELECT * FROM chapters WHERE project_id=?
+    ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 ELSE 2 END, order_index`).all(id)
   return { project, chapters }
 }
 
@@ -184,7 +195,8 @@ export function getTracker(db: Database.Database, pid: string) {
   const total = projectTotalWords(db, pid)
   const project = db.prepare('SELECT * FROM projects WHERE id=?').get(pid) as any
   const history = db.prepare('SELECT date, total_words, written FROM word_history WHERE project_id=? ORDER BY date').all(pid)
-  const chapters = db.prepare('SELECT id,title,status,word_count,order_index FROM chapters WHERE project_id=? ORDER BY order_index').all(pid)
+  const chapters = db.prepare(`SELECT id,title,status,word_count,order_index,kind,volume_id FROM chapters WHERE project_id=?
+    ORDER BY CASE kind WHEN 'front' THEN 0 WHEN 'chapter' THEN 1 ELSE 2 END, order_index`).all(pid)
   const lastSaved = (db.prepare('SELECT MAX(updated_at) m FROM chapters WHERE project_id=?').get(pid) as any).m
   return { total, history, chapters, lastSaved, wordGoal: project?.word_goal || 50000, dailyGoal: project?.daily_goal || 1000 }
 }

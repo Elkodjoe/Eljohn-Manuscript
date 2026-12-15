@@ -9,10 +9,11 @@ import GlossaryPanel from './components/GlossaryPanel'
 import CommentsPanel from './components/CommentsPanel'
 import PublishingPanel from './components/PublishingPanel'
 import TrackerPanel from './components/TrackerPanel'
+import QaPanel from './components/QaPanel'
 import Modal, { type ModalField } from './components/Modal'
 import { isEnabled, setEnabled, checkConnection, getModel, setModel } from './lib/localAi'
 
-type Tab = 'dashboard' | 'tracker' | 'search' | 'research' | 'glossary' | 'editing' | 'publishing' | 'settings'
+type Tab = 'dashboard' | 'tracker' | 'search' | 'research' | 'glossary' | 'editing' | 'quality' | 'publishing' | 'settings'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'dashboard', label: 'Dashboard' },
@@ -21,6 +22,7 @@ const TABS: { key: Tab; label: string }[] = [
   { key: 'research', label: 'Research' },
   { key: 'glossary', label: 'Glossary' },
   { key: 'editing', label: 'Review' },
+  { key: 'quality', label: 'Quality' },
   { key: 'publishing', label: 'Publish' },
   { key: 'settings', label: 'Settings' },
 ]
@@ -237,6 +239,7 @@ export default function App() {
         chapterCallbacks={chapterCallbacks}
         onToggleFocus={() => setFocusMode(!focusMode)}
         onOpenSettings={() => setTab('settings')}
+        onChanged={refreshAll}
       />
 
       <main className="main">
@@ -343,6 +346,10 @@ export default function App() {
                 {tab === 'editing' && (
                   <CommentsPanel projectId={project.id} chapters={chapters} comments={comments} tracked={tracked}
                     onChanged={refreshAll} onJumpToChapter={id => { setChapterId(id); setTab('dashboard') }} />
+                )}
+                {tab === 'quality' && (
+                  <QaPanel projectId={project.id} onChanged={refreshAll}
+                    onJumpToChapter={id => { setChapterId(id); setTab('dashboard') }} />
                 )}
                 {tab === 'publishing' && (
                   <PublishingPanel project={project} chapters={chapters} backups={backups} exports={exports}

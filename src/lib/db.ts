@@ -15,10 +15,16 @@ export const api = {
   deleteProject: (pid: string) => ipc()('projects:delete', pid),
   rootPath: () => ipc()('projects:rootPath'),
   // chapters
-  createChapter: (pid: string, title: string) => ipc()('chapters:create', pid, title),
+  createChapter: (pid: string, title: string, kind?: string, volumeId?: string, content?: string) => ipc()('chapters:create', pid, title, kind, volumeId, content),
   updateChapter: (pid: string, chapterId: string, patch: Record<string, unknown>) => ipc()('chapters:update', pid, chapterId, patch),
   deleteChapter: (pid: string, chapterId: string) => ipc()('chapters:delete', pid, chapterId),
   reorderChapters: (pid: string, ids: string[]) => ipc()('chapters:reorder', pid, ids),
+  // sections (volumes / parts)
+  listSections: (pid: string) => ipc()('sections:list', pid),
+  createSection: (pid: string, title: string, kind: string) => ipc()('sections:create', pid, title, kind),
+  updateSection: (pid: string, sectionId: string, patch: Record<string, unknown>) => ipc()('sections:update', pid, sectionId, patch),
+  deleteSection: (pid: string, sectionId: string) => ipc()('sections:delete', pid, sectionId),
+  reorderSections: (pid: string, ids: string[]) => ipc()('sections:reorder', pid, ids),
   // versions
   createVersion: (pid: string, chapterId: string, label: string) => ipc()('versions:create', pid, chapterId, label),
   listVersions: (pid: string, chapterId: string) => ipc()('versions:list', pid, chapterId),
@@ -61,6 +67,13 @@ export const api = {
   exportPdf: (pid: string, saveAs: boolean) => ipc()('export:pdf', pid, saveAs),
   exportMarkdown: (pid: string) => ipc()('export:markdown', pid),
   exportJson: (pid: string) => ipc()('export:json', pid),
+  exportEpub: (pid: string) => ipc()('export:epub', pid),
+  exportHtml: (pid: string) => ipc()('export:html', pid),
+  exportTxt: (pid: string) => ipc()('export:txt', pid),
+  // QA / preservation
+  qaReport: (pid: string) => ipc()('qa:report', pid),
+  findDuplicates: (pid: string) => ipc()('duplicates:find', pid),
+  validateBackup: (zipPath: string) => ipc()('backup:validate', zipPath),
   listExports: (pid: string) => ipc()('exports:list', pid),
   showInFolder: (p: string) => ipc()('shell:showInFolder', p),
   openPath: (p: string) => ipc()('shell:openPath', p),

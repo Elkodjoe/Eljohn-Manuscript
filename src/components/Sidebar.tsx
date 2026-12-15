@@ -22,6 +22,7 @@ type Props = {
   onToggleFocus: () => void
   onOpenSettings: () => void
   totalWords: number
+  onChanged: () => void
 }
 
 export default function Sidebar(p: Props) {
@@ -54,9 +55,11 @@ export default function Sidebar(p: Props) {
             onChange={e => p.onSearch(e.target.value)}
           />
           <ChapterList
+            projectId={p.projectId!}
             chapters={p.chapters}
             chapterId={p.chapterId}
             filter={p.search}
+            onChanged={p.onChanged}
             {...p.chapterCallbacks}
           />
           <div className="muted total">{p.totalWords.toLocaleString()} words total</div>
